@@ -7,7 +7,8 @@ on:
   #   publish_ref: publish a specific tag to npm with provenance (recover a
   #                release whose in-run publish was missed, or re-publish).
   #   go_tag:      build and attach the vitni-verify binaries to an existing Go
-  #                release (backfill a tag that shipped without them).
+  #                release that is missing them. The tag must contain
+  #                go/release-toolchain.
   workflow_dispatch:
     inputs:
       publish_ref:
@@ -15,19 +16,13 @@ on:
         required: false
         default: ""
       go_tag:
-        description: "Go release tag to attach vitni-verify binaries to (e.g. go/v0.5.3). Leave empty to skip."
+        description: "Go release tag (go/vX.Y.Z) to attach vitni-verify binaries to. Only tags that contain go/release-toolchain work. Leave empty to skip."
         required: false
         default: ""
 
 permissions:
   contents: write
   pull-requests: write
-
-env:
-  # The one Go toolchain pin for the shipped binaries. Exact patch, so the same
-  # version yields the same bytes on every run. Bump it deliberately, in its
-  # own commit: a new toolchain changes every binary hash.
-  GO_VERSION: "1.27.5"
 
 jobs:
   # 0. A dispatch that names neither input would otherwise skip every job and
@@ -203,7 +198,6 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.go-release.outputs.targets) }}
     env:
-      GOTOOLCHAIN: local # never let go.mod trigger a different toolchain download
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
       VERSION: ${{ needs.go-release.outputs.version }}
@@ -211,6 +205,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ needs.go-release.outputs.tag }}
+
+      # The recipe and its Go version come from the tagged commit, so a tag
+      # without them cannot be built. Say so before setup-go fails on the file.
+      - name: The tag carries the release toolchain pin
+        env:
+          TAG: ${{ needs.go-release.outputs.tag }}
+        run: |
+          if [ ! -f go/release-toolchain ]; then
+            echo "::error::$TAG has no go/release-toolchain, so its binaries cannot be built. Only tags that contain that file work, pick a newer go/v tag."
+            exit 1
+          fi
 
       - name: Tag matches the package version
         run: |
@@ -222,24 +227,15 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go/release-toolchain
           cache: false # a restored build cache would blur what the double build proves
-
-      - name: Toolchain is exactly the pinned version
-        run: |
-          got=$(go env GOVERSION)
-          if [ "$got" != "go${GO_VERSION}" ]; then
-            echo "::error::toolchain is $got, pinned go${GO_VERSION}"
-            exit 1
-          fi
 
       - name: Build twice and require identical bytes
         run: |
           name="vitni-verify_${VERSION}_${GOOS}_${GOARCH}"
           mkdir -p dist build1 build2
           for n in 1 2; do
-            (cd go && GOCACHE="$RUNNER_TEMP/gocache$n" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -ldflags='-s -w -buildid=' -o "$GITHUB_WORKSPACE/build$n/$name" ./cmd/vitni-verify)
+            GOCACHE="$RUNNER_TEMP/gocache$n" go/build-release.sh "$GITHUB_WORKSPACE/build$n/$name"
           done
           h1=$(sha256sum "build1/$name" | cut -d' ' -f1)
           h2=$(sha256sum "build2/$name" | cut -d' ' -f1)
@@ -335,11 +331,23 @@ jobs:
             echo "notes already carry the verification section"
             exit 0
           fi
+          # Name the Go version the binaries were built with, read from the tag.
+          if ! pin=$(gh api "repos/$GH_REPO/contents/go/release-toolchain?ref=$TAG" -H "Accept: application/vnd.github.raw"); then
+            echo "::error::could not read go/release-toolchain at $TAG: $pin"
+            exit 1
+          fi
+          if [[ ! $pin =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::go/release-toolchain at $TAG is not X.Y.Z: '$pin'"
+            exit 1
+          fi
           {
             printf '%s\n\n' "$body"
             printf '%s\n' "$marker"
             printf '%s\n\n' '## vitni-verify binaries'
-            printf '%s\n\n' "Static builds for linux/amd64 and darwin/arm64, built from this tag with Go ${GO_VERSION} by the release workflow. Rebuilding from the tag with that toolchain gives the same bytes: CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' ./cmd/vitni-verify, run in go/."
+            printf '%s\n\n' "Static builds for linux/amd64 and darwin/arm64, built from this tag by the release workflow with go/build-release.sh and Go ${pin} (go/release-toolchain). Rebuilding from a clean checkout of the tag with that script gives the same bytes:"
+            printf '%s\n' '```sh'
+            printf '%s\n' 'GOOS=<os> GOARCH=<arch> go/build-release.sh <absolute output path>'
+            printf '%s\n\n' '```'
             printf '%s\n\n' 'Verify a file against its line in SHA256SUMS:'
             printf '%s\n' '```sh'
             printf '%s\n' "grep ' <file>\$' SHA256SUMS | shasum -a 256 -c -"

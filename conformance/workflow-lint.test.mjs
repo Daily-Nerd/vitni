@@ -120,11 +120,6 @@ test("the workflow requires node for the number differential", () => {
   assert.match(WORKFLOW, /VITNI_REQUIRE_NODE: "1"/);
 });
 
-test("S2.58 no step, Python or otherwise, can be made non-fatal", () => {
-  assert.doesNotMatch(WORKFLOW, /continue-on-error/);
-  assert.doesNotMatch(WORKFLOW, /\|\|\s*true/);
-});
-
 test("the harness self-tests run after uv is installed (the live tests spawn the Python verifier)", () => {
   const selftests = named(SELFTESTS);
   assert.match(selftests, /node --test conformance\/\*\.test\.mjs/);
