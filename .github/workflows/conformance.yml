@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   cross-impl:
     runs-on: ubuntu-latest
@@ -19,13 +22,33 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version-file: go/release-toolchain
 
-      - name: Build + test Go reference
+      # The harness below runs the same bytes a release ships: linux/amd64,
+      # built by the release recipe, at the harness's default path.
+      - name: Build the Go verifier with the release recipe
+        run: GOOS=linux GOARCH=amd64 go/build-release.sh "$GITHUB_WORKSPACE/bin/vitni-verify-go"
+
+      - name: Hostile Go settings do not change the bytes
+        env:
+          GOEXPERIMENT: nojsonv2
+          GOAMD64: v3
+          GOFLAGS: -tags=foo
+          GOFIPS140: v1.0.0
         run: |
-          cd go
-          go build -o ../bin/vitni-verify-go ./cmd/vitni-verify
-          go test ./... -coverpkg=./... -coverprofile=coverage.out -covermode=atomic
+          GOOS=linux GOARCH=amd64 go/build-release.sh "$RUNNER_TEMP/hostile"
+          cmp "$GITHUB_WORKSPACE/bin/vitni-verify-go" "$RUNNER_TEMP/hostile"
+
+      - name: The other release target compiles (never run here)
+        run: GOOS=darwin GOARCH=arm64 go/build-release.sh "$RUNNER_TEMP/vitni-verify-darwin-arm64"
+
+      - name: Test Go reference
+        working-directory: go
+        run: go test -count=1 ./...
+
+      - name: Go coverage
+        working-directory: go
+        run: go test -count=1 ./... -coverpkg=./... -coverprofile=coverage.out -covermode=atomic
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -168,3 +191,21 @@ jobs:
           files: ./py/coverage.xml
           flags: py
           fail_ci_if_error: false
+
+  # The oldest Go that go/go.mod promises to support. GOTOOLCHAIN=local keeps a
+  # newer toolchain from being fetched to stand in for it.
+  go-minimum:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up the minimum Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+
+      - name: Test Go reference on the minimum Go
+        working-directory: go
+        run: go test -count=1 ./...

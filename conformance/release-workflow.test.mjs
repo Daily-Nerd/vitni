@@ -4,49 +4,78 @@
 // purpose: these are the properties that must survive an edit.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { jobText, runScript, stepNamed } from "./workflow-text.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW = readFileSync(join(ROOT, ".github", "workflows", "release.yml"), "utf8");
 
-// The text of one top-level job, from `  <name>:` to the next job or EOF.
-// Comment lines are dropped so prose never trips a guard.
-function job(name) {
-  const m = WORKFLOW.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z][a-z0-9-]*:\\n|(?![\\s\\S]))`, "m"));
-  assert.ok(m, `job "${name}" not found`);
-  return m[1].split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-}
+const job = (name) => jobText(WORKFLOW, name);
 
 test("job() isolates one job", () => {
   assert.match(job("publish-npm"), /npm publish --provenance/);
-  assert.doesNotMatch(job("publish-npm"), /go build/);
+  assert.doesNotMatch(job("publish-npm"), /build-release\.sh/);
   assert.throws(() => job("no-such-job"), /not found/);
 });
 
-test("the Go toolchain is pinned to an exact patch version, in one place", () => {
-  const pins = [...WORKFLOW.matchAll(/^  GO_VERSION: "(\d+\.\d+\.\d+)"$/gm)];
-  assert.equal(pins.length, 1, "exactly one GO_VERSION pin, with major.minor.patch");
-  assert.match(job("build-binaries"), /go-version: \$\{\{ env\.GO_VERSION \}\}/);
-  assert.doesNotMatch(WORKFLOW, /go-version: "/, "no literal go-version next to the pin");
-});
-
-test("the binary is built static and trimmed, twice, and the hashes must match", () => {
+test("the binaries are built with the Go version of the pin file", () => {
   const b = job("build-binaries");
-  assert.match(b, /CGO_ENABLED=0/);
-  assert.match(b, /-trimpath/);
-  assert.match(b, /-ldflags='-s -w -buildid='/);
-  assert.match(b, /-buildvcs=false/);
-  assert.match(b, /sha256sum/);
-  assert.match(b, /differ/, "a differing hash must produce an explicit failure");
-  assert.match(b, /GOCACHE/, "each build needs its own cache or the second build proves nothing");
+  assert.match(b, /uses: actions\/setup-go@v5\n        with:\n          go-version-file: go\/release-toolchain\n/);
+  assert.match(b, /cache: false/);
 });
 
-test("no gate can be made non-fatal and no asset is overwritten", () => {
-  assert.doesNotMatch(WORKFLOW, /continue-on-error/);
+// The flags live in go/build-release.sh and are asserted in
+// build-release.test.mjs. Here: the job builds only through that script.
+test("the binary is built by the recipe script, twice, and the hashes must match", () => {
+  const b = job("build-binaries");
+  assert.match(b, /for n in 1 2; do\n\s+GOCACHE="\$RUNNER_TEMP\/gocache\$n" go\/build-release\.sh "\$GITHUB_WORKSPACE\/build\$n\/\$name"\n\s+done/,
+    "each build needs its own cache or the second build proves nothing");
+  assert.match(b, /sha256sum/);
+  assert.match(b, /if \[ "\$h1" != "\$h2" \]; then/);
+  assert.match(b, /differ/, "a differing hash must produce an explicit failure");
+});
+
+const PIN_CHECK = "The tag carries the release toolchain pin";
+
+test("a tag without the pin file fails the build early with a clear message", () => {
+  const b = job("build-binaries");
+  const step = stepNamed(b, PIN_CHECK);
+  assert.ok(b.indexOf(PIN_CHECK) < b.indexOf("uses: actions/setup-go@"), "checked before setup-go reads the file");
+  assert.match(step, /TAG: \$\{\{ needs\.go-release\.outputs\.tag \}\}/);
+  const script = runScript(step);
+  const dir = mkdtempSync(join(tmpdir(), "vitni-pin-"));
+  try {
+    const run = () => spawnSync("bash", ["-e", "-c", script], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, TAG: "go/v0.0.1" } });
+    const without = run();
+    assert.equal(without.status, 1);
+    assert.match(without.stdout, /::error::go\/v0\.0\.1 has no go\/release-toolchain/);
+    mkdirSync(join(dir, "go"));
+    writeFileSync(join(dir, "go", "release-toolchain"), "0.0.0\n");
+    assert.equal(run().status, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the go_tag input says which tags work", () => {
+  const input = WORKFLOW.match(/^      go_tag:\n        description: "(.*)"$/m);
+  assert.ok(input, "go_tag input description");
+  assert.match(input[1], /go\/release-toolchain/);
+  assert.doesNotMatch(input[1], /go\/v\d/, "no example tag: none that predates the pin file works");
+});
+
+test("the release notes name the recipe script and the pin file", () => {
+  const notes = job("release-assets");
+  assert.match(notes, /go\/build-release\.sh/);
+  assert.match(notes, /go\/release-toolchain/);
+});
+
+test("no asset is overwritten", () => {
   assert.doesNotMatch(WORKFLOW, /--clobber/);
-  assert.doesNotMatch(WORKFLOW, /\|\| true/);
 });
 
 test("permissions are scoped per job", () => {

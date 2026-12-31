@@ -108,8 +108,9 @@ a protocol revision, never mixed within one.
 ## CI gates
 
 Every PR runs the conformance harness (`cross-impl`: build both
-implementations, run their test suites, then `compare.mjs`) and the PR
-convention check (`pr-validation.yml`):
+implementations, run their test suites, then `compare.mjs`), the Go tests on
+the minimum Go of `go/go.mod` (`go-minimum`) and the PR convention check
+(`pr-validation.yml`):
 
 - PR body links an issue labeled `status:approved` (`Closes #N`)
 - exactly one `type:*` label on the PR
@@ -119,9 +120,32 @@ convention check (`pr-validation.yml`):
 Scars-only PRs (`.scars/` moves) skip the issue gates; release-please PRs are
 exempt entirely.
 
+### Pipeline invariants
+
+What the pipeline promises. A change to a workflow or to the build must keep
+every row true, or change the row in the same pull request.
+
+| # | Invariant | Enforced by | Tested by |
+|---|---|---|---|
+| I1 | The binary CI tests and the binary we publish use the same toolchain and recipe. darwin/arm64 is compiled in CI, never run. | `go/build-release.sh`, the only build path, reading `go/release-toolchain` | the all-workflow test in `conformance/workflow.test.mjs`; the fake-`go` tests in `conformance/build-release.test.mjs` |
+| I2 | Ambient Go settings cannot change the bytes. | the `env -i` allow-list in `go/build-release.sh` | the hostile-environment build and `cmp` in `cross-impl`; `conformance/build-release.test.mjs` |
+| I3 | The declared minimum Go passes the Go tests. | job `go-minimum` in `conformance.yml` | `conformance/workflow.test.mjs` |
+
 ## Releases
 
 release-please, whole-repo lockstep: any change to either implementation bumps
 the single repo version. Tags `v*` (repo + npm) and `go/v*` (Go module) mint
 together; npm publishes via OIDC trusted publishing — no tokens, no manual
 steps.
+
+The released `vitni-verify` binaries are built by one script, with the Go
+version in `go/release-toolchain`. To rebuild one, check out the `go/v*` tag and
+run:
+
+```bash
+GOOS=linux GOARCH=amd64 go/build-release.sh "$PWD/vitni-verify"
+```
+
+To move to a new Go, change `go/release-toolchain` and nothing else. Every
+binary hash changes with it, and users get it with the next release. The `go_tag` dispatch of the release workflow works
+only for tags that contain that file.
