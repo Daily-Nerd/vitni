@@ -44,15 +44,22 @@ async function until(what, look, deadline, { now, sleep, log }) {
   }
 }
 
-// The commit a tag names. `tags/` keeps a branch of the same name out.
+// The commit a tag names. `refs/tags/` keeps a branch of the same name out. A
+// tag that does not exist is final: waiting will not make a typo right.
 async function commitOfTag(tag, repo, deadline, io) {
   const parts = tag.split("/");
   if (tag.includes("..") || parts.some((p) => p === "" || p === ".")) {
     throw new Refused(oneLine(`'${tag}' is not a tag name. Dispatch again with a release tag.`));
   }
-  const path = `repos/${repo}/commits/tags/${parts.map(encodeURIComponent).join("/")}`;
+  const path = `repos/${repo}/commits/refs/tags/${parts.map(encodeURIComponent).join("/")}`;
   return until(oneLine(`tag ${tag}`), async () => {
-    const commit = await io.api(path);
+    let commit;
+    try {
+      commit = await io.api(path);
+    } catch (e) {
+      if (!/HTTP (404|422)\b/.test(e.message)) throw e;
+      throw new Refused(oneLine(`there is no tag ${tag}: ${e.message}. Dispatch again with a release tag.`));
+    }
     if (!SHA.test(commit?.sha)) throw new Error("the answer names no commit");
     return { done: commit.sha };
   }, deadline, io);

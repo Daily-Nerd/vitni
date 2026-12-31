@@ -16,7 +16,7 @@ const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
 const RUNS = (sha) => `repos/o/r/actions/workflows/conformance.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`;
 const COMPARE = (sha) => `repos/o/r/compare/main...${sha}?per_page=1`;
-const TAG = (tag) => `repos/o/r/commits/tags/${tag}`;
+const TAG = (tag) => `repos/o/r/commits/refs/tags/${tag}`;
 
 const runOf = (fields = {}, sha = SHA) => ({
   run_number: 7, status: "completed", conclusion: "success", head_sha: sha, event: "push", head_branch: "main",
@@ -221,9 +221,21 @@ test("one good tag and one bad tag block both", async () => {
   await assert.rejects(gate(dispatch({ PUBLISH_REF: "v1.2.3", GO_TAG: "go/v1.2.3" }), tagged(stray).io), new RegExp(SHA));
 });
 
-test("an unknown tag or a tag answer without a commit fails after 20 minutes", async () => {
-  for (const [routes, seen] of [[{}, /HTTP 404/], [{ [TAG("v9.9.9")]: [{ sha: "" }] }, /commit/]]) {
-    const w = world(routes);
+test("a tag that does not exist is refused at once, by name", async () => {
+  for (const answer of [
+    "gh: No commit found for SHA: refs/tags/v9.9.9 (HTTP 422)",
+    "gh: Not Found (HTTP 404)",
+  ]) {
+    const w = world({ [TAG("v9.9.9")]: [new Error(answer)] });
+    await assert.rejects(gate(dispatch({ PUBLISH_REF: "v9.9.9" }), w.io), /there is no tag v9\.9\.9.*HTTP 4/, answer);
+    assert.equal(w.clock.ms, 0, answer);
+    assert.equal(w.calls.length, 1, answer);
+  }
+});
+
+test("any other failure to resolve a tag is retried", async () => {
+  for (const [answer, seen] of [[new Error("gh: Bad gateway (HTTP 502)"), /HTTP 502/], [new Error("gh: rate limit (HTTP 403)"), /HTTP 403/], [{ sha: "" }, /commit/]]) {
+    const w = world({ [TAG("v9.9.9")]: [answer] });
     await assert.rejects(gate(dispatch({ PUBLISH_REF: "v9.9.9" }), w.io), (e) => {
       assert.match(e.message, /v9\.9\.9.*20 minutes/s);
       assert.match(e.message, seen);

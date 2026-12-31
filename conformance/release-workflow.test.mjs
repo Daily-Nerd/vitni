@@ -101,13 +101,14 @@ const executable = (path, text) => {
 
 // A fake gh: `api` answers with `api.out` and `api.status`, `release view`
 // prints the current notes, `release edit` leaves a mark.
+const GO_SHA = "c".repeat(40);
 const notesStep = (api, check) => runStep("release-assets", "Add verification instructions to the release notes", {
-  env: { TAG: "go/v0.0.1", GH_REPO: "o/r" },
+  env: { TAG: "go/v0.0.1", GH_REPO: "o/r", GO_SHA },
   setup: (dir) => {
     writeFileSync(join(dir, "api.out"), api.out);
     executable(join(dir, "gh"), `#!/bin/sh
 case "$1 $2" in
-  "api repos/o/r/contents/go/release-toolchain?ref=refs/tags/go/v0.0.1")
+  "api repos/o/r/contents/go/release-toolchain?ref=${GO_SHA}")
     [ "$3 $4" = "-H Accept: application/vnd.github.raw" ] || exit 64
     cat api.out; exit ${api.status} ;;
   "release view") echo "Existing notes." ;;
@@ -125,6 +126,21 @@ test("the release notes name the Go version the tag pins", () => {
     assert.match(notes, /go\/build-release\.sh and Go 9\.8\.7 \(go\/release-toolchain\)/);
     assert.match(notes, /^Existing notes\.$/m);
     assert.ok(existsSync(join(dir, "edited")));
+  });
+});
+
+test("the release notes read the pin at the commit the gate judged", () => {
+  const step = stepNamed(job("release-assets"), "Add verification instructions to the release notes");
+  assert.match(step, /^          GO_SHA: \$\{\{ needs\.gate\.outputs\.go_sha \}\}$/m);
+});
+
+// An attestation names the commit the run started from, which on a dispatch is
+// not the tagged one.
+test("the release notes do not claim the provenance names the tagged commit", () => {
+  notesStep({ out: "9.8.7\n", status: 0 }, (res, dir) => {
+    const notes = readFileSync(join(dir, "notes.md"), "utf8");
+    assert.ok(notes.includes("Or verify the build provenance, which shows the file was built by this repository's release workflow. The commit it names is the one the workflow run started from. For binaries attached later by hand that is not the tagged commit; rebuild with the script above to check the file against the tag.\n"), notes);
+    assert.doesNotMatch(notes, /from the tagged commit/);
   });
 });
 
@@ -261,7 +277,21 @@ test("the gate runs the script with the release sha and both inputs", () => {
     "run: node conformance/release-gate.mjs gate",
   ]) assert.ok(step.split("\n").some((l) => l.trim() === line), line);
   for (const sha of ["npm_sha", "go_sha"]) assert.match(g, new RegExp(`^      ${sha}: \\$\\{\\{ steps\\.judge\\.outputs\\.${sha} \\}\\}$`, "m"));
-  assert.match(g, /uses: actions\/checkout@v4$/m, "the script comes from the workflow's own commit");
+});
+
+// The judge is the workflow's own copy of the script. A `with:` here could
+// take it from the very tag being judged.
+test("the gate checks out the workflow's commit and nothing else", () => {
+  const checkouts = stepsOf(job("gate")).filter((s) => s.includes("actions/checkout@"));
+  assert.deepEqual(checkouts.map((s) => s.trim()), ["- uses: actions/checkout@v4"]);
+});
+
+test("no step is conditional: a skipped step leaves its job green", () => {
+  assert.doesNotMatch(WORKFLOW, /^(?:      - |        )if:/m);
+});
+
+test("no concurrency group can cancel a release halfway", () => {
+  assert.doesNotMatch(WORKFLOW, /^\s*concurrency:/m);
 });
 
 test("release-complete needs every other job and judges their results", () => {
@@ -297,12 +327,12 @@ test("conformance.yml exists, runs on push to main and skips no job", () => {
 const CONDITIONS = {
   "dispatch-inputs": "${{ github.event_name == 'workflow_dispatch' }}",
   "release-please": "github.event_name == 'push'",
-  "gate": "${{ !cancelled() && (needs.release-please.outputs.releases_created == 'true' || github.event_name == 'workflow_dispatch') }}",
+  "gate": "${{ !cancelled() && ((needs.release-please.result == 'success' && needs.release-please.outputs.releases_created == 'true') || github.event_name == 'workflow_dispatch') }}",
   "publish-npm": "${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.npm_sha != '' }}",
-  "tag-go": "${{ !cancelled() && needs.gate.result == 'success' && github.event_name == 'push' }}",
-  "go-release": "${{ !cancelled() && needs.gate.result == 'success' && (needs.tag-go.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.go_tag != '')) }}",
-  "build-binaries": "${{ !cancelled() && needs.gate.result == 'success' && needs.go-release.result == 'success' }}",
-  "release-assets": "${{ !cancelled() && needs.go-release.result == 'success' && needs.build-binaries.result == 'success' }}",
+  "tag-go": "${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && github.event_name == 'push' }}",
+  "go-release": "${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && (needs.tag-go.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.go_tag != '')) }}",
+  "build-binaries": "${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && needs.go-release.result == 'success' }}",
+  "release-assets": "${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && needs.go-release.result == 'success' && needs.build-binaries.result == 'success' }}",
   "release-complete": "${{ !cancelled() }}",
 };
 const NEEDS = {
@@ -313,7 +343,7 @@ const NEEDS = {
   "tag-go": ["gate"],
   "go-release": ["gate", "tag-go"],
   "build-binaries": ["gate", "go-release"],
-  "release-assets": ["go-release", "build-binaries"],
+  "release-assets": ["gate", "go-release", "build-binaries"],
 };
 
 test("each job states what it waits for", () => {

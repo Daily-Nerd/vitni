@@ -80,11 +80,11 @@ jobs:
   #    of conformance.yml did not end in success. A run that is still going is
   #    waited for, up to 20 minutes. The logic and its tests are in
   #    conformance/release-gate.mjs. The commits it outputs are the only ones
-  #    the jobs below check out. A dispatch skips release-please, hence
-  #    !cancelled().
+  #    the jobs below check out. A push needs a release-please job that
+  #    succeeded. A dispatch skips release-please, hence !cancelled().
   gate:
     needs: release-please
-    if: ${{ !cancelled() && (needs.release-please.outputs.releases_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && ((needs.release-please.result == 'success' && needs.release-please.outputs.releases_created == 'true') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -152,7 +152,7 @@ jobs:
   #    Push only: a dispatch never mints a tag.
   tag-go:
     needs: gate
-    if: ${{ !cancelled() && needs.gate.result == 'success' && github.event_name == 'push' }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -189,7 +189,7 @@ jobs:
   #    every later step interpolates it. The target list also lives only here.
   go-release:
     needs: [gate, tag-go]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.tag-go.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.go_tag != '')) }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && (needs.tag-go.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.go_tag != '')) }}
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -222,7 +222,7 @@ jobs:
   #    never rebuilds anything, so what is attested is what is published.
   build-binaries:
     needs: [gate, go-release]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.go-release.result == 'success' }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && needs.go-release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -305,8 +305,8 @@ jobs:
   #    exists to prevent. If an asset is truly wrong, delete it by hand and
   #    re-run the dispatch.
   release-assets:
-    needs: [go-release, build-binaries]
-    if: ${{ !cancelled() && needs.go-release.result == 'success' && needs.build-binaries.result == 'success' }}
+    needs: [gate, go-release, build-binaries]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && needs.go-release.result == 'success' && needs.build-binaries.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -359,6 +359,8 @@ jobs:
           fi
 
       - name: Add verification instructions to the release notes
+        env:
+          GO_SHA: ${{ needs.gate.outputs.go_sha }}
         run: |
           marker='<!-- vitni-verify-binaries -->'
           body=$(gh release view "$TAG" --json body --jq .body)
@@ -366,13 +368,14 @@ jobs:
             echo "notes already carry the verification section"
             exit 0
           fi
-          # Name the Go version the binaries were built with, read from the tag.
-          if ! pin=$(gh api "repos/$GH_REPO/contents/go/release-toolchain?ref=refs/tags/$TAG" -H "Accept: application/vnd.github.raw"); then
-            echo "::error::could not read go/release-toolchain at $TAG: $pin"
+          # Name the Go version the binaries were built with, read at the commit
+          # they were built from, so a moved tag cannot make the two disagree.
+          if ! pin=$(gh api "repos/$GH_REPO/contents/go/release-toolchain?ref=$GO_SHA" -H "Accept: application/vnd.github.raw"); then
+            echo "::error::could not read go/release-toolchain at $GO_SHA ($TAG): $pin"
             exit 1
           fi
           if [[ ! $pin =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::go/release-toolchain at $TAG is not X.Y.Z: '$pin'"
+            echo "::error::go/release-toolchain at $GO_SHA ($TAG) is not X.Y.Z: '$pin'"
             exit 1
           fi
           {
@@ -387,7 +390,7 @@ jobs:
             printf '%s\n' '```sh'
             printf '%s\n' "grep ' <file>\$' SHA256SUMS | shasum -a 256 -c -"
             printf '%s\n\n' '```'
-            printf '%s\n\n' 'Or verify the build provenance, which shows the file was built by this workflow from the tagged commit:'
+            printf '%s\n\n' "Or verify the build provenance, which shows the file was built by this repository's release workflow. The commit it names is the one the workflow run started from. For binaries attached later by hand that is not the tagged commit; rebuild with the script above to check the file against the tag."
             printf '%s\n' '```sh'
             printf '%s\n' 'gh attestation verify <file> --repo Daily-Nerd/vitni'
             printf '%s\n' '```'
