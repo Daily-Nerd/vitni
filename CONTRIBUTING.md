@@ -131,6 +131,9 @@ every row true, or change the row in the same pull request.
 | I1 | The binary CI tests and the binary we publish use the same toolchain and recipe. darwin/arm64 is compiled in CI, never run. | `go/build-release.sh`, the only build path in CI and in releases, reading `go/release-toolchain` | the all-workflow test in `conformance/workflow.test.mjs`; the fake-`go` tests in `conformance/build-release.test.mjs` |
 | I2 | Ambient Go settings cannot change the bytes. | the `env -i` allow-list in `go/build-release.sh` | the hostile-environment build and `cmp` in `cross-impl`; `conformance/build-release.test.mjs` |
 | I3 | The declared minimum Go passes the Go tests. | job `go-minimum` in `conformance.yml` | `conformance/workflow.test.mjs` |
+| I4 | `release.yml` publishes no npm package, Go tag or binary from a commit without a successful push run of `conformance.yml` on `main`. darwin/arm64 is compiled there, never run. An edited `release.yml` dispatched from a branch skips the gate. | job `gate` running `conformance/release-gate.mjs` | `conformance/release-gate.test.mjs`; `conformance/release-workflow.test.mjs` |
+| I5 | npm, `go/v*` and the binaries come from the commit the gate judged. On a release that is the commit `v*` points to. | `gate` reads release-please's `sha`; the later jobs check out its `npm_sha` and `go_sha` | `conformance/release-gate.test.mjs`; `conformance/release-workflow.test.mjs` |
+| I9 | A release run fails unless every job that publishes what it was asked for ended in success. | job `release-complete` | `conformance/release-gate.test.mjs`; `conformance/release-workflow.test.mjs` |
 
 ## Releases
 
@@ -138,6 +141,46 @@ release-please, whole-repo lockstep: any change to either implementation bumps
 the single repo version. Tags `v*` (repo + npm) and `go/v*` (Go module) mint
 together; npm publishes via OIDC trusted publishing — no tokens, no manual
 steps.
+
+Before anything is published, job `gate` takes the commit of the release,
+requires it to be on `main` and reads that commit's push run of
+`conformance.yml`. A successful run lets the release continue, any other result
+stops it. While the run is still going, or missing, or the API fails, the gate
+asks again every 15 seconds and gives up after 20 minutes. A stopped release
+leaves only the `v*` tag and its GitHub release, source only.
+
+A dispatch of the release workflow takes `publish_ref` (a tag to publish to
+npm, which needs no `go/release-toolchain`) and `go_tag`. Both go through the
+gate. With both set, one tag that does not pass blocks both.
+
+### When the release gate stops a release
+
+- **Flaky conformance run.** Re-run that conformance run. When it is green, open
+  the `release` run and choose **Re-run failed jobs**, within 30 days of the
+  run. Never **Re-run all jobs**: release-please finds nothing new to release,
+  everything below it is skipped, and the run ends green having published
+  nothing.
+- **Real failure.** Fix forward with a new release. The red version stays
+  source only.
+- **Only npm failed.** Dispatch the release workflow with
+  `publish_ref=vX.Y.Z`.
+- **The gate itself blocks a good release**, because of a bug in the gate or
+  because the 30 days are over. A re-run uses the old script, so fix the gate on
+  `main` first. npm is covered by the `publish_ref` dispatch. For the Go module,
+  check that the conformance run of the release commit passed, then make the tag
+  and its release by hand:
+
+  ```bash
+  git fetch origin --tags
+  sha=$(git rev-parse 'vX.Y.Z^{commit}')
+  gh run list --workflow conformance.yml --commit "$sha" --event push --branch main
+  git tag go/vX.Y.Z "$sha"
+  git push origin go/vX.Y.Z
+  gh release create go/vX.Y.Z --title go/vX.Y.Z \
+    --notes "Go module release tracking @daily-nerd/vitni@X.Y.Z. Changelog: CHANGELOG.md."
+  ```
+
+  Then dispatch with `go_tag=go/vX.Y.Z`. The binaries still pass the gate.
 
 ### Release binaries
 

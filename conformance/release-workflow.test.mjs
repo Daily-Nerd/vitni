@@ -9,12 +9,17 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { jobText, runScript, stepNamed } from "./workflow-text.mjs";
+import { jobText, permissionsOf, runScript, stepNamed, stepsOf } from "./workflow-text.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW = readFileSync(join(ROOT, ".github", "workflows", "release.yml"), "utf8");
 
 const job = (name) => jobText(WORKFLOW, name);
+const JOB_NAMES = [...WORKFLOW.split(/^jobs:$/m)[1].matchAll(/^  ([a-z][a-z0-9-]*):$/gm)].map((m) => m[1]);
+const needsOf = (name) => {
+  const m = job(name).match(/^    needs: (?:\[(.*)\]|(\S+))$/m);
+  return m ? (m[1] ?? m[2]).split(/,\s*/) : [];
+};
 
 test("job() isolates one job", () => {
   assert.match(job("publish-npm"), /npm publish --provenance/);
@@ -102,7 +107,7 @@ const notesStep = (api, check) => runStep("release-assets", "Add verification in
     writeFileSync(join(dir, "api.out"), api.out);
     executable(join(dir, "gh"), `#!/bin/sh
 case "$1 $2" in
-  "api repos/o/r/contents/go/release-toolchain?ref=go/v0.0.1")
+  "api repos/o/r/contents/go/release-toolchain?ref=refs/tags/go/v0.0.1")
     [ "$3 $4" = "-H Accept: application/vnd.github.raw" ] || exit 64
     cat api.out; exit ${api.status} ;;
   "release view") echo "Existing notes." ;;
@@ -163,13 +168,53 @@ test("two builds with different bytes fail the build job", () => {
   buildStep("echo same", (res) => assert.equal(res.status, 0, res.stdout + res.stderr));
 });
 
-test("the binaries are built from the tagged commit", () => {
-  assert.match(job("build-binaries"),
-    /uses: actions\/checkout@v4\n        with:\n          ref: refs\/tags\/\$\{\{ needs\.go-release\.outputs\.tag \}\}\n/);
+// One source of truth: every job below the gate that checks out, checks out
+// the commit the gate judged. release-complete is the exception, it only runs
+// the workflow's own script and publishes nothing.
+test("every job that publishes checks out the commit the gate judged", () => {
+  const want = { "publish-npm": "npm_sha", "tag-go": "go_sha", "build-binaries": "go_sha" };
+  const seen = {};
+  for (const name of JOB_NAMES.filter((n) => n !== "gate" && n !== "release-complete")) {
+    for (const step of stepsOf(job(name)).filter((s) => s.includes("actions/checkout@"))) {
+      const ref = step.match(/^          ref: \$\{\{ needs\.gate\.outputs\.(\w+) \}\}$/m);
+      assert.ok(ref, `${name} checks out something else than the gate's commit`);
+      assert.ok(needsOf(name).includes("gate"), `${name} needs gate`);
+      seen[name] = ref[1];
+    }
+  }
+  assert.deepEqual(seen, want);
+  assert.doesNotMatch(WORKFLOW, /GITHUB_SHA|github\.sha|github\.ref\b/, "no job picks its own commit");
+});
+
+test("tag-go tags the commit the gate judged", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vitni-tag-"));
+  try {
+    for (const tool of ["git", "gh"]) executable(join(dir, tool), `#!/bin/sh\necho "${tool} $*" >> calls\n`);
+    mkdirSync(join(dir, "ts"));
+    writeFileSync(join(dir, "ts", "package.json"), '{"version":"1.2.3"}');
+    const step = stepNamed(job("tag-go"), "Tag and release the Go module");
+    assert.match(step, /^          GO_SHA: \$\{\{ needs\.gate\.outputs\.go_sha \}\}$/m);
+    const res = spawnSync("bash", ["-e", "-c", runScript(step)], {
+      cwd: dir, encoding: "utf8", timeout: 30_000,
+      env: { PATH: `${dir}:${process.env.PATH}`, GO_SHA: "c".repeat(40), GITHUB_SHA: "d".repeat(40), GITHUB_OUTPUT: "output" },
+    });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(readFileSync(join(dir, "calls"), "utf8"), new RegExp(`^git tag go/v1\\.2\\.3 ${"c".repeat(40)}$`, "m"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("no asset is overwritten", () => {
   assert.doesNotMatch(WORKFLOW, /--clobber/);
+});
+
+test("the gate and the completion job hold exactly the permissions they use", () => {
+  assert.deepEqual(permissionsOf(job("gate")), { contents: "read", actions: "read" });
+  assert.deepEqual(permissionsOf(job("release-complete")), { contents: "read" });
+  assert.deepEqual(permissionsOf(job("publish-npm")), { contents: "read", "id-token": "write" });
+  assert.deepEqual(permissionsOf(job("tag-go")), { contents: "write" });
+  assert.equal(WORKFLOW.match(/actions: read/g)?.length, 1);
 });
 
 test("permissions are scoped per job", () => {
@@ -195,7 +240,6 @@ test("provenance is attested for each binary and the verify text is published", 
 test("the npm escape hatch survives and a dispatch must name something to do", () => {
   assert.match(WORKFLOW, /publish_ref:/);
   assert.match(WORKFLOW, /go_tag:/);
-  assert.match(job("publish-npm"), /github\.event\.inputs\.publish_ref != ''/);
   assert.match(job("dispatch-inputs"), /exit 1/);
 });
 
@@ -203,18 +247,83 @@ test("the release workflow carries no em-dash", () => {
   assert.ok(!WORKFLOW.includes(String.fromCharCode(0x2014)));
 });
 
+test("the gate runs the script with the release sha and both inputs", () => {
+  const g = job("gate");
+  assert.match(job("release-please"), /^      sha: \$\{\{ steps\.rp\.outputs\.sha \}\}$/m);
+  const step = stepNamed(g, "Require a passing conformance run on the release commit");
+  for (const line of [
+    "id: judge",
+    "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+    "EVENT: ${{ github.event_name }}",
+    "RELEASE_SHA: ${{ needs.release-please.outputs.sha }}",
+    "PUBLISH_REF: ${{ github.event.inputs.publish_ref }}",
+    "GO_TAG: ${{ github.event.inputs.go_tag }}",
+    "run: node conformance/release-gate.mjs gate",
+  ]) assert.ok(step.split("\n").some((l) => l.trim() === line), line);
+  for (const sha of ["npm_sha", "go_sha"]) assert.match(g, new RegExp(`^      ${sha}: \\$\\{\\{ steps\\.judge\\.outputs\\.${sha} \\}\\}$`, "m"));
+  assert.match(g, /uses: actions\/checkout@v4$/m, "the script comes from the workflow's own commit");
+});
+
+test("release-complete needs every other job and judges their results", () => {
+  assert.deepEqual(needsOf("release-complete").sort(), JOB_NAMES.filter((n) => n !== "release-complete").sort());
+  assert.equal(JOB_NAMES.at(-1), "release-complete");
+  const step = stepNamed(job("release-complete"), "Everything this run was asked to publish is published");
+  for (const line of [
+    "NEEDS: ${{ toJSON(needs) }}",
+    "EVENT: ${{ github.event_name }}",
+    "PUBLISH_REF: ${{ github.event.inputs.publish_ref }}",
+    "GO_TAG: ${{ github.event.inputs.go_tag }}",
+    "run: node conformance/release-gate.mjs complete",
+  ]) assert.ok(step.split("\n").some((l) => l.trim() === line), line);
+});
+
+test("release-please refreshes an open release PR when main moves", () => {
+  assert.equal(JSON.parse(readFileSync(join(ROOT, "release-please-config.json"), "utf8"))["always-update"], true);
+});
+
+// The gate reads the push run of conformance.yml on main. A job-level
+// condition there would let a run succeed with that job skipped.
+test("conformance.yml exists, runs on push to main and skips no job", () => {
+  const ci = readFileSync(join(ROOT, ".github", "workflows", "conformance.yml"), "utf8");
+  assert.match(ci, /^on:\n  push:\n    branches: \[main\]\n/m);
+  assert.doesNotMatch(ci, /^    if:/m);
+});
+
 // A job with no `if:` runs only when every ANCESTOR succeeded, not just its
 // direct needs. On a go_tag dispatch release-please and tag-go are skipped,
-// so a plain job below go-release is skipped too and the run still ends
-// green. Every job below tag-go must say what it waits for, and `always()`
-// is out because it also runs after a cancel.
-test("jobs below a skippable job gate on their direct needs, not on every ancestor", () => {
+// so a plain job below them is skipped too and the run still ends green.
+// Every job says here what it waits for, so a new job cannot be added without
+// a line. `always()` is out because it also runs after a cancel.
+const CONDITIONS = {
+  "dispatch-inputs": "${{ github.event_name == 'workflow_dispatch' }}",
+  "release-please": "github.event_name == 'push'",
+  "gate": "${{ !cancelled() && (needs.release-please.outputs.releases_created == 'true' || github.event_name == 'workflow_dispatch') }}",
+  "publish-npm": "${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.npm_sha != '' }}",
+  "tag-go": "${{ !cancelled() && needs.gate.result == 'success' && github.event_name == 'push' }}",
+  "go-release": "${{ !cancelled() && needs.gate.result == 'success' && (needs.tag-go.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.go_tag != '')) }}",
+  "build-binaries": "${{ !cancelled() && needs.gate.result == 'success' && needs.go-release.result == 'success' }}",
+  "release-assets": "${{ !cancelled() && needs.go-release.result == 'success' && needs.build-binaries.result == 'success' }}",
+  "release-complete": "${{ !cancelled() }}",
+};
+const NEEDS = {
+  "dispatch-inputs": [],
+  "release-please": [],
+  "gate": ["release-please"],
+  "publish-npm": ["gate"],
+  "tag-go": ["gate"],
+  "go-release": ["gate", "tag-go"],
+  "build-binaries": ["gate", "go-release"],
+  "release-assets": ["go-release", "build-binaries"],
+};
+
+test("each job states what it waits for", () => {
   assert.doesNotMatch(WORKFLOW, /always\(\)/);
-  for (const name of ["go-release", "build-binaries", "release-assets"]) {
-    assert.match(job(name), /^    if: \$\{\{ !cancelled\(\) && /m, `${name} must gate with !cancelled()`);
+  assert.deepEqual(JOB_NAMES.slice().sort(), Object.keys(CONDITIONS).sort(), "every job has a line here");
+  for (const name of JOB_NAMES) {
+    assert.equal(job(name).match(/^    if: (.*)$/m)?.[1], CONDITIONS[name], name);
+    if (name in NEEDS) assert.deepEqual(needsOf(name).sort(), NEEDS[name].slice().sort(), name);
+    if (needsOf(name).length) assert.match(CONDITIONS[name], /^\$\{\{ !cancelled\(\)/, name);
   }
-  assert.match(job("build-binaries"), /needs\.go-release\.result == 'success'/);
-  assert.match(job("release-assets"), /needs\.build-binaries\.result == 'success'/);
 });
 
 // A release PR opened with the default GITHUB_TOKEN has its pull_request runs
