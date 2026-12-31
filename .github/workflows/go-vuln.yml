@@ -24,6 +24,7 @@ jobs:
   # demonstrably run.
   scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -57,11 +58,13 @@ jobs:
           if-no-files-found: error
 
   # The only job that can write. It runs on main only, with a checkout of main
-  # and first-party actions.
+  # and first-party actions. A re-run keeps the old commit, and artifacts survive
+  # attempts, so only the first attempt of a run may write.
   report:
     needs: scan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     concurrency: go-vuln-report
     permissions:
       contents: read
@@ -70,15 +73,18 @@ jobs:
       - uses: actions/checkout@v4
 
       # A scan that broke uploaded nothing, so this step fails and the issue
-      # stays as it is.
+      # stays as it is. The artifact comes from the job that runs third-party
+      # code, so it is unpacked outside the checkout, never over the script.
       - name: Take the result of the scan
         uses: actions/download-artifact@v8
         with:
           name: go-vuln-report
+          path: ${{ runner.temp }}/go-vuln
 
       - name: Keep the tracking issue up to date
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ASSIGNEE: Kibukx
+          RESULT_FILE: ${{ runner.temp }}/go-vuln/go-vuln.json
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node conformance/go-vuln.mjs report

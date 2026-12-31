@@ -288,7 +288,9 @@ const BOT = "github-actions[bot]";
 const subject = (advisories, fields = {}) => ({ toolchain: GOOD, db_last_modified: "2026-12-16T21:59:06Z", advisories, ...fields });
 const resultOf = (tree = [], published = []) => ({ subjects: { tree: subject(tree), published: subject(published, { tag: TAGGED }) } });
 const adv = (id, reachable) => ({ id, reachable });
-const marker = (...entries) => `<!-- go-vuln: ${entries.join(",")} -->`;
+// The marker names what was judged, then what was found there.
+const JUDGED = [`published@${TAGGED}@go${GOOD}`, `tree@go${GOOD}`];
+const marker = (...entries) => `<!-- go-vuln: ${[...JUDGED, ...entries].sort().join(",")} -->`;
 const issue = (number, fields = {}) => ({ number, state: "open", user: { login: BOT }, body: marker(`tree:${REACHED}:yes`), ...fields });
 const closed = (number, by, fields = {}) => issue(number, { state: "closed", closed_at: `2026-12-0${number}T00:00:00Z`, closed_by: { login: by }, ...fields });
 const REPORT_ENV = { GITHUB_REPOSITORY: "o/r", ASSIGNEE: "someone", RUN_URL: "https://example.test/runs/1" };
@@ -352,6 +354,75 @@ test("actionable with an open issue: a different list updates the body and comme
   assert.deepEqual(Object.keys(writes[1][2]), ["body"]);
   assert.deepEqual(await told(ON_TREE, [issue(3)]), []);
   assert.deepEqual(await told(ON_TREE, [issue(3, { body: `${marker(`tree:${REACHED}:yes`)}\r\n\r\nedited by hand` })]), []);
+});
+
+test("another published tag or another Go version is a different list, although the advisories are the same", async () => {
+  for (const change of [
+    (r) => { r.subjects.published.tag = "go/v0.7.4"; },
+    (r) => { r.subjects.published.toolchain = BAD; },
+    (r) => { r.subjects.tree.toolchain = BAD; },
+  ]) {
+    const moved = resultOf([adv(REACHED, true)]);
+    change(moved);
+    const writes = await told(moved, [issue(3)]);
+    assert.deepEqual(kinds(writes), ["POST issues/3/comments", "PATCH issues/3"]);
+    for (const s of Object.values(moved.subjects)) assert.ok(writes[1][2].body.includes(`go${s.toolchain}`));
+    assert.ok(writes[1][2].body.includes(moved.subjects.published.tag));
+    // the body it wrote is then the same list
+    assert.deepEqual(await told(moved, [issue(3, { body: writes[1][2].body })]), []);
+  }
+});
+
+// The script itself with a fake `gh`, which records what it was asked and gets
+// on stdin. The result is read from RESULT_FILE, never from the checkout.
+function reportWithGh(result, issues) {
+  const dir = mkdtempSync(join(tmpdir(), "vitni-vuln-gh-"));
+  try {
+    const log = join(dir, "calls");
+    writeFileSync(join(dir, "gh"), `#!${process.execPath}
+const { appendFileSync, readFileSync } = require("node:fs");
+const argv = process.argv.slice(2);
+const stdin = argv.includes("--input") ? readFileSync(0, "utf8") : "";
+appendFileSync(${JSON.stringify(log)}, JSON.stringify([argv, stdin]) + "\\n");
+const get = argv[2] === "GET";
+console.log(JSON.stringify(get ? ${JSON.stringify(issues)} : { number: 99, assignees: [{ login: "someone" }] }));
+`);
+    chmodSync(join(dir, "gh"), 0o755);
+    mkdirSync(join(dir, "elsewhere"));
+    writeFileSync(join(dir, "elsewhere", "result.json"), JSON.stringify(result));
+    writeFileSync(join(dir, "go-vuln.json"), "planted in the working directory");
+    const run = spawnSync(process.execPath, [SCRIPT, "report"], {
+      cwd: dir, encoding: "utf8", timeout: 30_000,
+      env: { ...REPORT_ENV, PATH: `${dir}:/usr/bin:/bin`, HOME: dir, RESULT_FILE: join(dir, "elsewhere", "result.json") },
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    return readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const sent = (method, path) => ["api", "--method", method, path, "--input", "-"];
+const LISTING = [["api", "--method", "GET", "repos/o/r/issues?state=all&per_page=100&page=1"], ""];
+
+test("each write reaches gh with its method, path and body", () => {
+  const opened = reportWithGh(ON_TREE, []);
+  assert.deepEqual(opened[0], LISTING);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(opened[1][0], sent("POST", "repos/o/r/issues"));
+  const made = JSON.parse(opened[1][1]);
+  assert.deepEqual(made.assignees, ["someone"]);
+  assert.equal(made.title, "Go vulnerability scan: advisories need action");
+  assert.ok(made.body.startsWith(marker(`tree:${REACHED}:yes`)), made.body);
+
+  const updated = reportWithGh(ON_TREE, [issue(3, { body: marker() })]);
+  assert.deepEqual(updated.slice(1).map(([argv]) => argv), [sent("POST", "repos/o/r/issues/3/comments"), sent("PATCH", "repos/o/r/issues/3")]);
+  assert.match(JSON.parse(updated[1][1]).body, /changed.*https:\/\/example\.test\/runs\/1/);
+  assert.ok(JSON.parse(updated[2][1]).body.startsWith(marker(`tree:${REACHED}:yes`)));
+
+  const shut = reportWithGh(resultOf(), [issue(3)]);
+  assert.deepEqual(shut.slice(1).map(([argv]) => argv), [sent("POST", "repos/o/r/issues/3/comments"), sent("PATCH", "repos/o/r/issues/3")]);
+  assert.match(JSON.parse(shut[1][1]).body, /Nothing needs action.*https:\/\/example\.test\/runs\/1/);
+  assert.deepEqual(JSON.parse(shut[2][1]), { state: "closed", state_reason: "completed" });
 });
 
 test("an advisory that turns reachable is a different list", async () => {

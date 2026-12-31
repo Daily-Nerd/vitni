@@ -40,10 +40,10 @@ test("there are two jobs and only report may write, and only issues", () => {
   assert.equal(WORKFLOW.match(/: write$/gm).length, 1);
 });
 
-test("report never runs on a pull request or off main, and runs even when the scan failed", () => {
+test("report never runs on a pull request, off main or on a re-run, and runs even when the scan failed", () => {
   const report = job("report");
   assert.match(report, /^    needs: scan$/m);
-  assert.deepEqual(conditions(report), ["if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}"]);
+  assert.deepEqual(conditions(report), ["if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}"]);
 });
 
 test("report runs the script from main and nothing from a third party", () => {
@@ -80,10 +80,30 @@ test("the result is handed to report also after a failed scan, under one name", 
   assert.deepEqual(conditions(upload), ["if: ${{ !cancelled() }}"]);
   assert.match(upload, /uses: actions\/upload-artifact@v7\n/);
   assert.match(upload, /^          name: go-vuln-report\n          path: go-vuln\.json\n          if-no-files-found: error$/m);
-  const download = stepNamed(job("report"), "Take the result of the scan");
-  assert.match(download, /^          name: go-vuln-report$/m);
-  assert.doesNotMatch(download, /path:|pattern:/, "it lands where the script reads it");
   assert.match(readFileSync(join(ROOT, "conformance", "go-vuln.mjs"), "utf8"), /const RESULT = "go-vuln\.json";/);
+});
+
+// The artifact comes from the job that runs third-party code. Unpacked over the
+// checkout it could replace the script that holds the write token.
+test("the artifact is unpacked outside the checkout and read from there", () => {
+  const download = stepNamed(job("report"), "Take the result of the scan");
+  assert.equal(download.trimEnd(), [
+    "      - name: Take the result of the scan",
+    "        uses: actions/download-artifact@v8",
+    "        with:",
+    "          name: go-vuln-report",
+    "          path: ${{ runner.temp }}/go-vuln",
+  ].join("\n"));
+  const step = stepNamed(job("report"), "Keep the tracking issue up to date");
+  assert.match(step, /^          RESULT_FILE: \$\{\{ runner\.temp \}\}\/go-vuln\/go-vuln\.json$/m);
+});
+
+test("neither job can hang for hours", () => {
+  for (const name of ["scan", "report"]) assert.match(job(name), /^    timeout-minutes: 20$/m, name);
+});
+
+test("a local run leaves nothing to commit", () => {
+  assert.match(readFileSync(join(ROOT, ".gitignore"), "utf8"), /^go-vuln\.json$/m);
 });
 
 test("report is told the assignee and its own run", () => {

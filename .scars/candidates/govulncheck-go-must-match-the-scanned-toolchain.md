@@ -1,7 +1,7 @@
 ---
 id: 0
 type: landmine
-title: govulncheck loads nothing unless it was built by, and finds first on PATH, a Go at least as new as the one it scans
+title: govulncheck loads nothing unless it was built by, and finds first on PATH, a Go of at least the scanned minor version
 severity: medium
 confidence: 0.9
 created: 2026-12-31
@@ -21,8 +21,9 @@ status: candidate
 `go-vuln.yml` installs govulncheck after setting up the Go of
 `go/release-toolchain`, and `go-vuln.mjs` puts each scanned toolchain's own
 `bin` first on `PATH`. Both look like detours. `GOTOOLCHAIN` alone is not
-enough: an older `go` on `PATH`, or an older Go that built govulncheck, fails
-to load the standard library of the newer one.
+enough: a `go` on `PATH`, or a Go that built govulncheck, of an older minor
+version fails to load the newer standard library. An older patch release of the
+same minor is fine (built with go1.27.4, it scanned go1.27.5).
 
 Keep the install after the setup step and keep the PATH order. A published
 release built with a newer minor Go than the pin fails the scan the same way.

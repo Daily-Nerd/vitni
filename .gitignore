@@ -1,4 +1,5 @@
 /bin/
+go-vuln.json
 node_modules/
 dist/
 *.log

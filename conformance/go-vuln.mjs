@@ -6,7 +6,7 @@
 //     (a pull request run judges the tree only). Writes go-vuln.json once every
 //     subject is judged, then exits 1 if the code reaches any advisory.
 //   node conformance/go-vuln.mjs report
-//     Keeps the tracking issue in step with go-vuln.json.
+//     Keeps the tracking issue in step with the go-vuln.json named by RESULT_FILE.
 //
 // A scan counts only if it demonstrably ran; everything else is a failure and
 // never "clean". Node built-ins only.
@@ -196,8 +196,14 @@ function accepted(text) {
   return subjects;
 }
 
+// What the issue is about: what was judged and what was found there. A new
+// published tag or Go version is a change too, or the description would keep
+// naming the old one.
 const listOf = (subjects) => Object.entries(subjects)
-  .flatMap(([name, s]) => s.advisories.map((a) => `${name}:${a.id}:${a.reachable ? "yes" : "no"}`))
+  .flatMap(([name, s]) => [
+    `${[name, s.tag, `go${s.toolchain}`].filter(Boolean).join("@")}`,
+    ...s.advisories.map((a) => `${name}:${a.id}:${a.reachable ? "yes" : "no"}`),
+  ])
   .sort().join(",");
 
 function describe(subjects, runUrl) {
@@ -216,7 +222,7 @@ function describe(subjects, runUrl) {
     "",
     "A reachable advisory fails every scan until a `fix` release is built with a Go that has the fix. For an unreachable one on `main`, move `go/release-toolchain` in a `ci` commit, which releases nothing.",
     "",
-    `The workflow keeps this issue up to date and closes it when nothing needs action. Closing it by hand acknowledges this list. ${HELP}`,
+    `The workflow keeps this issue up to date and closes it when nothing needs action. Closing it by hand acknowledges what it lists. ${HELP}`,
     "",
     `Last change from ${runUrl}`,
   ].join("\n");
@@ -260,9 +266,9 @@ export async function report(env, { api, log, read }) {
     return log(`closed issue ${issue.number}`);
   }
   if (open) {
-    if (same) return log(`issue ${issue.number} already lists these advisories`);
+    if (same) return log(`issue ${issue.number} is up to date`);
     // The comment goes first: once the body is new, a later run sees no change.
-    await comment("The list of advisories changed, see the description.");
+    await comment("What was judged or found changed, see the description.");
     await patch({ body: describe(subjects, env.RUN_URL) });
     return log(`updated issue ${issue.number}`);
   }
@@ -309,7 +315,7 @@ async function main(command) {
     }
     console.log("the code reaches no known vulnerability");
   } else if (command === "report") {
-    await report(process.env, { api: ghApi, log: console.log, read: () => readFileSync(RESULT, "utf8") });
+    await report(process.env, { api: ghApi, log: console.log, read: () => readFileSync(process.env.RESULT_FILE, "utf8") });
   } else {
     throw new Error(`usage: go-vuln.mjs scan|report, got '${command ?? ""}'`);
   }

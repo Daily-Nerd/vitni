@@ -135,7 +135,7 @@ every row true, or change the row in the same pull request.
 | I5 | npm, `go/v*` and the binaries come from the commit the gate judged. On a release that is the commit `v*` points to. Provenance names the commit the run started from. | `gate` reads release-please's `sha`; the later jobs check out its `npm_sha` and `go_sha` | `conformance/release-gate.test.mjs`; `conformance/release-workflow.test.mjs` |
 | I6 | A scan result counts only if govulncheck exited 0 on the expected Go, in source mode at symbol level, and read an advisory from the official database. | `conformance/go-vuln.mjs` | `conformance/go-vuln.test.mjs` |
 | I7 | An advisory the verifier's code reaches, on `main` or in the published binary, fails the scheduled scan. | `conformance/go-vuln.mjs`, exit code | `conformance/go-vuln.test.mjs` |
-| I8 | The token with which `go-vuln.yml` writes issues shares no job with pull request code or a third-party tool. | its own job `report`, on `main` only | `conformance/go-vuln-workflow.test.mjs` |
+| I8 | The token with which `go-vuln.yml` writes issues shares no job with pull request code or a third-party tool. | its own job `report`, on `main` only. The limit: anyone with push access can edit `go-vuln.yml` on a branch and give a job `issues: write`, which a fork cannot. | `conformance/go-vuln-workflow.test.mjs` |
 | I9 | A release run fails unless every job that publishes what it was asked for ended in success. | job `release-complete` | `conformance/release-gate.test.mjs`; `conformance/release-workflow.test.mjs` |
 | I10 | A scan result that is missing, malformed or has a subject not judged never changes the tracking issue. | the report in `conformance/go-vuln.mjs` | `conformance/go-vuln.test.mjs` |
 
@@ -148,7 +148,8 @@ Go release, with the source of its tag and the Go version read from its binary.
 A pull request run judges the tree only. darwin/arm64 is not scanned.
 
 - An advisory the code **reaches** fails the run. The fix is a `fix` release
-  built with a Go that has the fix.
+  built with a Go that has the fix. While no Go has the fix yet, the scan stays
+  red every day until one ships.
 - An advisory the code does **not** reach is reported and the run stays green.
   Move the pin in a `ci` commit, which releases nothing. The next release is
   clean.
@@ -158,13 +159,17 @@ A pull request run judges the tree only. darwin/arm64 is not scanned.
 On `main` the job `report` keeps one tracking issue, opened and assigned by the
 workflow. It is open while `main` has any advisory or the published binary has a
 reachable one, and the workflow closes it when neither is true. Closing it by
-hand acknowledges the advisories it lists: it stays closed until that list
-changes, and a reachable advisory still fails every run. The issue is found by
+hand acknowledges what it lists: it stays closed until the advisories, the
+published tag or a Go version changes, and a reachable advisory still fails
+every run. The issue is found by
 its author and the hidden marker on the first line of its description, so leave
 that line alone.
 
+To try again, start a new run on `main`. A re-run judges the old commit and never
+touches the issue.
+
 To run the scan locally, install the `govulncheck` version named in
-`go-vuln.yml` with a Go at least as new as the pin, fetch the tags and run
+`go-vuln.yml` with a Go of at least the minor version of the pin, fetch the tags and run
 `GITHUB_REPOSITORY=Daily-Nerd/vitni node conformance/go-vuln.mjs scan`. It
 writes `go-vuln.json` in the current directory.
 
@@ -173,8 +178,11 @@ activity, so a check outside this repository is meant to watch the scan. Its
 interface: ask
 `GET https://api.github.com/repos/Daily-Nerd/vitni/actions/workflows/go-vuln.yml/runs?event=schedule&branch=main&status=success&per_page=1`
 without a token, and alert when the newest `created_at` is more than three days
-old, the list is empty or the request fails. The file name `go-vuln.yml` is
-therefore frozen.
+old, the list is empty or the request fails. It also fires when scheduled scans
+have been red for three days, because of a reachable advisory or a broken scan,
+so look at the workflow's runs first. Switch it on only after the first green
+scheduled run: before that the list is empty and it fires at once. The file name
+`go-vuln.yml` is therefore frozen.
 
 ## Releases
 
