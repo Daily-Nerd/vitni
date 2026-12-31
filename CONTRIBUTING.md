@@ -159,14 +159,14 @@ A pull request run judges the tree only. darwin/arm64 is not scanned.
 On `main` the job `report` keeps one tracking issue, opened and assigned by the
 workflow. It is open while `main` has any advisory or the published binary has a
 reachable one, and the workflow closes it when neither is true. Closing it by
-hand acknowledges what it lists: it stays closed until the advisories, the
-published tag or a Go version changes, and a reachable advisory still fails
-every run. The issue is found by
+hand acknowledges what it lists: it stays closed, and after the advisories, the
+published tag or a Go version change, a new issue is opened if something still
+needs action. A reachable advisory still fails every run. The issue is found by
 its author and the hidden marker on the first line of its description, so leave
 that line alone.
 
-To try again, start a new run on `main`. A re-run judges the old commit and never
-touches the issue.
+A re-run judges the old commit, skips the report and can end green without
+touching the issue, so to try again, start a new run on `main`.
 
 To run the scan locally, install the `govulncheck` version named in
 `go-vuln.yml` with a Go of at least the minor version of the pin, fetch the tags and run
@@ -181,8 +181,8 @@ without a token, and alert when the newest `created_at` is more than three days
 old, the list is empty or the request fails. It also fires when scheduled scans
 have been red for three days, because of a reachable advisory or a broken scan,
 so look at the workflow's runs first. Switch it on only after the first green
-scheduled run: before that the list is empty and it fires at once. The file name
-`go-vuln.yml` is therefore frozen.
+scheduled run: before that the list is empty and it fires at once. The query
+uses the file name, so `go-vuln.yml` is frozen.
 
 ## Releases
 
