@@ -23,7 +23,7 @@ test("the recipe script is executable", () => {
 
 // Run `body` with a temp dir holding a fake go that reports `version` and logs
 // each call. The log path is written into the fake: its environment is closed.
-function withFakeGo(version, body) {
+function withFakeGo(version, body, buildStatus = 0) {
   const dir = mkdtempSync(join(tmpdir(), "vitni-recipe-"));
   const log = join(dir, "calls.jsonl");
   try {
@@ -32,6 +32,7 @@ const fs = require("node:fs");
 const argv = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv, env: process.env, cwd: process.cwd() }) + "\\n");
 if (argv[0] === "env") console.log(${JSON.stringify(version)});
+if (argv[0] === "build") process.exitCode = ${buildStatus};
 `);
     chmodSync(join(dir, "go"), 0o755);
     const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : []);
@@ -46,7 +47,7 @@ const HOSTILE = {
   GOTOOLCHAIN: "local", GOENV: "/nonexistent", GOWORK: "/nonexistent", CGO_ENABLED: "1",
 };
 const run = (dir, args, env, script = SCRIPT) => spawnSync(script, args, {
-  cwd: dir, encoding: "utf8",
+  cwd: dir, encoding: "utf8", timeout: 30_000,
   env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, GOOS: "linux", GOARCH: "amd64", ...env },
 });
 // macOS adds this to a process by itself; the script did not pass it.
@@ -120,6 +121,31 @@ test("a pin file that is not X.Y.Z builds nothing", () => {
       assert.notEqual(res.status, 0, JSON.stringify(bad));
       assert.match(res.stderr, /release-toolchain/);
     }
+    assert.deepEqual(calls(), []);
+  });
+});
+
+test("a failed go build fails the script", () => {
+  withFakeGo(`go${pin()}`, ({ dir, calls }) => {
+    assert.equal(run(dir, [join(dir, "bin")], {}).status, 3);
+    assert.equal(calls().at(-1).argv[0], "build");
+  }, 3);
+});
+
+test("an output path that is a directory is refused before go runs", () => {
+  withFakeGo(`go${pin()}`, ({ dir, calls }) => {
+    const res = run(dir, [dir], {});
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /is a directory/);
+    assert.deepEqual(calls(), []);
+  });
+});
+
+test("an unset HOME is reported before go runs", () => {
+  withFakeGo(`go${pin()}`, ({ dir, calls }) => {
+    const res = run(dir, [join(dir, "bin")], { HOME: undefined });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /set HOME/);
     assert.deepEqual(calls(), []);
   });
 });

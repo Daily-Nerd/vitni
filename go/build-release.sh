@@ -19,6 +19,8 @@ case $out in
   /*) ;;
   *) die "the output path must be absolute, got '$out'" ;;
 esac
+[ ! -d "$out" ] || die "the output path '$out' is a directory, give the path of the file to write"
+[ -n "${HOME:-}" ] || die "set HOME, go keeps its caches and downloaded toolchains under it"
 [ -n "${GOOS:-}" ] || die "set GOOS to the target operating system"
 [ -n "${GOARCH:-}" ] || die "set GOARCH to the target architecture"
 

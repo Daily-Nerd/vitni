@@ -14,14 +14,15 @@ git clone https://github.com/Daily-Nerd/vitni.git
 cd vitni
 ```
 
-Go 1.21+ and Node 20+ cover the implementations. The conformance-vector
+Go 1.21+ and Node 20+ cover the implementations; the workflow tests under
+`conformance/` also need `jq`. The conformance-vector
 generators are Python, driven by [uv](https://docs.astral.sh/uv/) — no pip,
 no manual venvs.
 
 ## Tests
 
 ```bash
-cd go && go test ./...          # Go suite (includes vector-driven tests)
+cd go && go test -count=1 ./... # Go suite (includes vector-driven tests)
 cd ts && npm install && npm run build && npm test
 uv run --no-project --python 3.10 python -I -m unittest discover -s py/tests -t py
 uv run --no-project --python 3.13 python -I -m unittest discover -s py/tests -t py
@@ -127,7 +128,7 @@ every row true, or change the row in the same pull request.
 
 | # | Invariant | Enforced by | Tested by |
 |---|---|---|---|
-| I1 | The binary CI tests and the binary we publish use the same toolchain and recipe. darwin/arm64 is compiled in CI, never run. | `go/build-release.sh`, the only build path, reading `go/release-toolchain` | the all-workflow test in `conformance/workflow.test.mjs`; the fake-`go` tests in `conformance/build-release.test.mjs` |
+| I1 | The binary CI tests and the binary we publish use the same toolchain and recipe. darwin/arm64 is compiled in CI, never run. | `go/build-release.sh`, the only build path in CI and in releases, reading `go/release-toolchain` | the all-workflow test in `conformance/workflow.test.mjs`; the fake-`go` tests in `conformance/build-release.test.mjs` |
 | I2 | Ambient Go settings cannot change the bytes. | the `env -i` allow-list in `go/build-release.sh` | the hostile-environment build and `cmp` in `cross-impl`; `conformance/build-release.test.mjs` |
 | I3 | The declared minimum Go passes the Go tests. | job `go-minimum` in `conformance.yml` | `conformance/workflow.test.mjs` |
 
@@ -138,14 +139,28 @@ the single repo version. Tags `v*` (repo + npm) and `go/v*` (Go module) mint
 together; npm publishes via OIDC trusted publishing — no tokens, no manual
 steps.
 
+### Release binaries
+
+This applies to releases after `go/v0.7.3`. For `go/v0.7.0` to `go/v0.7.3`,
+the rebuild command is in that release's notes.
+
 The released `vitni-verify` binaries are built by one script, with the Go
-version in `go/release-toolchain`. To rebuild one, check out the `go/v*` tag and
-run:
+version in `go/release-toolchain`. To rebuild one, take a clean checkout of the
+`go/v*` tag (an untracked `.go` file in the package changes the hash) and run:
 
 ```bash
 GOOS=linux GOARCH=amd64 go/build-release.sh "$PWD/vitni-verify"
 ```
 
+The script reaches the Go module proxy directly. It ignores proxy and
+`GOPROXY` settings, so it cannot run behind a proxy or against a mirror.
+
 To move to a new Go, change `go/release-toolchain` and nothing else. Every
-binary hash changes with it, and users get it with the next release. The `go_tag` dispatch of the release workflow works
-only for tags that contain that file.
+binary hash changes with it, and users get it with the next release. The
+`go_tag` dispatch of the release workflow works only for tags that contain that
+file, which means releases after `go/v0.7.3`.
+
+Frozen for outside users: the asset names
+`vitni-verify_<version>_<os>_<arch>`, `SHA256SUMS`, the paths
+`go/release-toolchain` and `go/build-release.sh`, and the check names
+`cross-impl` and `go-minimum`.

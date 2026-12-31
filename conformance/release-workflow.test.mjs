@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,7 +49,7 @@ test("a tag without the pin file fails the build early with a clear message", ()
   const script = runScript(step);
   const dir = mkdtempSync(join(tmpdir(), "vitni-pin-"));
   try {
-    const run = () => spawnSync("bash", ["-e", "-c", script], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, TAG: "go/v0.0.1" } });
+    const run = () => spawnSync("bash", ["-e", "-c", script], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, TAG: "go/v0.0.1" }, timeout: 30_000 });
     const without = run();
     assert.equal(without.status, 1);
     assert.match(without.stdout, /::error::go\/v0\.0\.1 has no go\/release-toolchain/);
@@ -72,6 +72,100 @@ test("the release notes name the recipe script and the pin file", () => {
   const notes = job("release-assets");
   assert.match(notes, /go\/build-release\.sh/);
   assert.match(notes, /go\/release-toolchain/);
+});
+
+// Run one step's script as the runner would (bash -e) in an empty directory
+// prepared by `setup`, then hand the result to `check`.
+function runStep(jobName, stepName, { setup = () => {}, env = {} }, check) {
+  const dir = mkdtempSync(join(tmpdir(), "vitni-step-"));
+  try {
+    setup(dir);
+    const res = spawnSync("bash", ["-e", "-c", runScript(stepNamed(job(jobName), stepName))], {
+      cwd: dir, encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, ...env }, timeout: 30_000,
+    });
+    check(res, dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const executable = (path, text) => {
+  writeFileSync(path, text);
+  chmodSync(path, 0o755);
+};
+
+// A fake gh: `api` answers with `api.out` and `api.status`, `release view`
+// prints the current notes, `release edit` leaves a mark.
+const notesStep = (api, check) => runStep("release-assets", "Add verification instructions to the release notes", {
+  env: { TAG: "go/v0.0.1", GH_REPO: "o/r" },
+  setup: (dir) => {
+    writeFileSync(join(dir, "api.out"), api.out);
+    executable(join(dir, "gh"), `#!/bin/sh
+case "$1 $2" in
+  "api repos/o/r/contents/go/release-toolchain?ref=go/v0.0.1")
+    [ "$3 $4" = "-H Accept: application/vnd.github.raw" ] || exit 64
+    cat api.out; exit ${api.status} ;;
+  "release view") echo "Existing notes." ;;
+  "release edit") : > edited ;;
+  *) exit 64 ;;
+esac
+`);
+  },
+}, check);
+
+test("the release notes name the Go version the tag pins", () => {
+  notesStep({ out: "9.8.7\n", status: 0 }, (res, dir) => {
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const notes = readFileSync(join(dir, "notes.md"), "utf8");
+    assert.match(notes, /go\/build-release\.sh and Go 9\.8\.7 \(go\/release-toolchain\)/);
+    assert.match(notes, /^Existing notes\.$/m);
+    assert.ok(existsSync(join(dir, "edited")));
+  });
+});
+
+test("a missing or malformed pin fails the notes step and writes no notes", () => {
+  const bad = [
+    { out: "", status: 0 },
+    { out: "go9.8.7\n", status: 0 },
+    { out: "9.8\n", status: 0 },
+    { out: "9.8.7\n1.2.3\n", status: 0 },
+    { out: '{"message":"Not Found","status":"404"}', status: 1 },
+    { out: "9.8.7\n", status: 1 },
+  ];
+  for (const api of bad) {
+    notesStep(api, (res, dir) => {
+      assert.equal(res.status, 1, JSON.stringify(api));
+      assert.match(res.stdout, /::error::.*go\/release-toolchain/, JSON.stringify(api));
+      assert.ok(!existsSync(join(dir, "notes.md")) && !existsSync(join(dir, "edited")), JSON.stringify(api));
+    });
+  }
+});
+
+// The fake recipe writes `bytes` (shell text) into the output path it is given.
+const buildStep = (bytes, check) => runStep("build-binaries", "Build twice and require identical bytes", {
+  env: { VERSION: "0.0.1", GOOS: "linux", GOARCH: "amd64", RUNNER_TEMP: "tmp", GITHUB_WORKSPACE: ".", GITHUB_ENV: "github_env" },
+  setup: (dir) => {
+    mkdirSync(join(dir, "go"));
+    executable(join(dir, "go", "build-release.sh"), `#!/bin/sh
+echo x >> calls
+mkdir -p "$(dirname "$1")"
+${bytes} > "$1"
+`);
+  },
+}, check);
+
+test("two builds with different bytes fail the build job", () => {
+  buildStep("wc -l < calls", (res, dir) => {
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stdout, /::error::.*differ/);
+    assert.ok(!existsSync(join(dir, "dist", "vitni-verify_0.0.1_linux_amd64")));
+  });
+  buildStep("echo same", (res) => assert.equal(res.status, 0, res.stdout + res.stderr));
+});
+
+test("the binaries are built from the tagged commit", () => {
+  assert.match(job("build-binaries"),
+    /uses: actions\/checkout@v4\n        with:\n          ref: refs\/tags\/\$\{\{ needs\.go-release\.outputs\.tag \}\}\n/);
 });
 
 test("no asset is overwritten", () => {

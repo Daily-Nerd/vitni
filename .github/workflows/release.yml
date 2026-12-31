@@ -331,11 +331,20 @@ jobs:
             echo "notes already carry the verification section"
             exit 0
           fi
+          # Name the Go version the binaries were built with, read from the tag.
+          if ! pin=$(gh api "repos/$GH_REPO/contents/go/release-toolchain?ref=$TAG" -H "Accept: application/vnd.github.raw"); then
+            echo "::error::could not read go/release-toolchain at $TAG: $pin"
+            exit 1
+          fi
+          if [[ ! $pin =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::go/release-toolchain at $TAG is not X.Y.Z: '$pin'"
+            exit 1
+          fi
           {
             printf '%s\n\n' "$body"
             printf '%s\n' "$marker"
             printf '%s\n\n' '## vitni-verify binaries'
-            printf '%s\n\n' 'Static builds for linux/amd64 and darwin/arm64, built from this tag by the release workflow with go/build-release.sh and the Go version in go/release-toolchain. Rebuilding from the tag with that script gives the same bytes:'
+            printf '%s\n\n' "Static builds for linux/amd64 and darwin/arm64, built from this tag by the release workflow with go/build-release.sh and Go ${pin} (go/release-toolchain). Rebuilding from a clean checkout of the tag with that script gives the same bytes:"
             printf '%s\n' '```sh'
             printf '%s\n' 'GOOS=<os> GOARCH=<arch> go/build-release.sh <absolute output path>'
             printf '%s\n\n' '```'
