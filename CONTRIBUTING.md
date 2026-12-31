@@ -155,9 +155,11 @@ gate. With both set, one tag that does not pass blocks both.
 
 ### When the release gate stops a release
 
-- **The release-please job itself is red.** Do not re-run it: a re-run can end
-  green with nothing published. Check whether the `v*` release exists. If it
-  does, use `publish_ref` for npm and the by-hand steps below for Go.
+- **The release-please job itself is red.** First check whether the `v*` release
+  exists. If it does, do not re-run the job: a re-run can end green with nothing
+  published. Use `publish_ref` for npm and the by-hand steps below for Go. If it
+  does not, nothing was released yet: choose **Re-run failed jobs** and check
+  that the release appears. The rest of the run then goes through the gate.
 - **Flaky conformance run.** Re-run that conformance run. When it is green, open
   the `release` run and choose **Re-run failed jobs**, within 30 days of the
   run. Never **Re-run all jobs**: release-please finds nothing new to release,

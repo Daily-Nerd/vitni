@@ -279,11 +279,15 @@ test("the gate runs the script with the release sha and both inputs", () => {
   for (const sha of ["npm_sha", "go_sha"]) assert.match(g, new RegExp(`^      ${sha}: \\$\\{\\{ steps\\.judge\\.outputs\\.${sha} \\}\\}$`, "m"));
 });
 
-// The judge is the workflow's own copy of the script. A `with:` here could
-// take it from the very tag being judged.
-test("the gate checks out the workflow's commit and nothing else", () => {
-  const checkouts = stepsOf(job("gate")).filter((s) => s.includes("actions/checkout@"));
-  assert.deepEqual(checkouts.map((s) => s.trim()), ["- uses: actions/checkout@v4"]);
+// The judge is the workflow's own copy of the script. A `with:` on the checkout
+// of a job that runs it could take it from the very tag being judged.
+test("jobs that run the release gate script check out the workflow's commit and nothing else", () => {
+  const judges = JOB_NAMES.filter((name) => job(name).includes("release-gate.mjs"));
+  assert.deepEqual(judges, ["gate", "release-complete"]);
+  for (const name of judges) {
+    const checkouts = stepsOf(job(name)).filter((s) => s.includes("actions/checkout@"));
+    assert.deepEqual(checkouts.map((s) => s.trim()), ["- uses: actions/checkout@v4"], name);
+  }
 });
 
 test("no step is conditional: a skipped step leaves its job green", () => {
