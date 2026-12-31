@@ -149,3 +149,15 @@ test("an unset HOME is reported before go runs", () => {
     assert.deepEqual(calls(), []);
   });
 });
+
+test("an output path ending in a slash is refused before go runs", () => {
+  withFakeGo(`go${pin()}`, ({ dir, calls }) => {
+    for (const out of [`${join(dir, "new")}/`, `${dir}/`]) {
+      const res = run(dir, [out], {});
+      assert.notEqual(res.status, 0, out);
+      assert.match(res.stderr, /(ends in a slash|is a directory)/, out);
+    }
+    assert.deepEqual(calls(), []);
+    assert.ok(!existsSync(join(dir, "new")));
+  });
+});

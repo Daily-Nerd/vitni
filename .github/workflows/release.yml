@@ -9,6 +9,8 @@ on:
   #   go_tag:      build and attach the vitni-verify binaries to an existing Go
   #                release that is missing them. The tag must contain
   #                go/release-toolchain.
+  # Every commit named here has to pass the gate (job gate below). With both
+  # inputs, one tag that does not pass blocks both.
   workflow_dispatch:
     inputs:
       publish_ref:
@@ -50,6 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       releases_created: ${{ steps.rp.outputs.releases_created }}
+      # The commit release-please tagged v<version>, not always the pushed one.
+      sha: ${{ steps.rp.outputs.sha }}
     # The App token does every write, so GITHUB_TOKEN gets no scopes here.
     permissions: {}
     steps:
@@ -72,14 +76,43 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
 
-  # 2. Publish the npm package.
+  # 2. Nothing is published from a commit that is not on main or whose push run
+  #    of conformance.yml did not end in success. A run that is still going is
+  #    waited for, up to 20 minutes. The logic and its tests are in
+  #    conformance/release-gate.mjs. The commits it outputs are the only ones
+  #    the jobs below check out. A push needs a release-please job that
+  #    succeeded. A dispatch skips release-please, hence !cancelled().
+  gate:
+    needs: release-please
+    if: ${{ !cancelled() && ((needs.release-please.result == 'success' && needs.release-please.outputs.releases_created == 'true') || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # read the conformance runs
+    outputs:
+      npm_sha: ${{ steps.judge.outputs.npm_sha }}
+      go_sha: ${{ steps.judge.outputs.go_sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require a passing conformance run on the release commit
+        id: judge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+          PUBLISH_REF: ${{ github.event.inputs.publish_ref }}
+          GO_TAG: ${{ github.event.inputs.go_tag }}
+        run: node conformance/release-gate.mjs gate
+
+  # 3. Publish the npm package.
   #    Fires automatically when a release is cut, OR manually via workflow_dispatch
   #    against a given tag. Auth is OIDC trusted publishing (no NPM_TOKEN);
   #    provenance is attested. Requires a trusted publisher registered on npm
   #    for this repo + this workflow file.
   publish-npm:
-    needs: release-please
-    if: ${{ !cancelled() && (needs.release-please.outputs.releases_created == 'true' || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_ref != '')) }}
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.npm_sha != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -87,8 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # On manual dispatch, build the requested tag; otherwise the pushed ref.
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_ref || github.ref }}
+          ref: ${{ needs.gate.outputs.npm_sha }}
 
       - uses: actions/setup-node@v4
         with:
@@ -111,15 +143,16 @@ jobs:
           cd ts
           npm publish --provenance --access public
 
-  # 3. Mint the matching Go module tag. A Go release is just a tag (no version
+  # 4. Mint the matching Go module tag. A Go release is just a tag (no version
   #    file, no publish), so the workflow creates go/v<version> on the same commit
   #    release-please tagged as v<version>: keeping the Go module and the npm
   #    package in lockstep. release-please's go release-type can't be given a
   #    component name, so it can't emit the go/ tag prefix itself (it collided
   #    with the ts v* tag); minting it here is deterministic.
+  #    Push only: a dispatch never mints a tag.
   tag-go:
-    needs: release-please
-    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -128,12 +161,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.gate.outputs.go_sha }}
           fetch-depth: 0
 
       - name: Tag and release the Go module
         id: tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GO_SHA: ${{ needs.gate.outputs.go_sha }}
         run: |
           # Single repo version lives in ts/package.json (bumped by release-please
           # extra-files). Read it from the released commit: no output-key coupling.
@@ -142,19 +177,19 @@ jobs:
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "$tag" "${GITHUB_SHA}"
+          git tag "$tag" "$GO_SHA"
           git push origin "$tag"
           gh release create "$tag" \
             --title "$tag" \
             --notes "Go module release tracking @daily-nerd/vitni@${VERSION}. Changelog: CHANGELOG.md."
 
-  # 4. Resolve which Go release gets binaries, once, for the jobs below. The tag
+  # 5. Resolve which Go release gets binaries, once, for the jobs below. The tag
   #    name is the single source of the version: from tag-go on a release, from
   #    the go_tag input on a backfill dispatch. The tag is validated here because
   #    every later step interpolates it. The target list also lives only here.
   go-release:
-    needs: tag-go
-    if: ${{ !cancelled() && (needs.tag-go.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.go_tag != '')) }}
+    needs: [gate, tag-go]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && (needs.tag-go.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.go_tag != '')) }}
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -180,14 +215,14 @@ jobs:
             echo 'targets=[{"goos":"linux","goarch":"amd64"},{"goos":"darwin","goarch":"arm64"}]'
           } >> "$GITHUB_OUTPUT"
 
-  # 5. Build one target per leg from the tagged commit. Invariant: the same
+  # 6. Build one target per leg from the commit the gate judged. Invariant: the same
   #    source and toolchain give the same bytes, so each target is built twice
   #    with separate build caches and the job fails if the hashes differ. The
   #    binary is attested here, where it was produced; the aggregate job below
   #    never rebuilds anything, so what is attested is what is published.
   build-binaries:
-    needs: go-release
-    if: ${{ !cancelled() && needs.go-release.result == 'success' }}
+    needs: [gate, go-release]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && needs.go-release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -204,9 +239,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ needs.go-release.outputs.tag }}
+          ref: ${{ needs.gate.outputs.go_sha }}
 
-      # The recipe and its Go version come from the tagged commit, so a tag
+      # The recipe and its Go version come from the tag's commit, so a tag
       # without them cannot be built. Say so before setup-go fails on the file.
       - name: The tag carries the release toolchain pin
         env:
@@ -259,7 +294,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # 6. Combine the legs into one release. Done in a single job after every leg
+  # 7. Combine the legs into one release. Done in a single job after every leg
   #    so SHA256SUMS is written once, from the complete set, with no race
   #    between matrix legs. Only contents: write; nothing is built or signed.
   #
@@ -270,8 +305,8 @@ jobs:
   #    exists to prevent. If an asset is truly wrong, delete it by hand and
   #    re-run the dispatch.
   release-assets:
-    needs: [go-release, build-binaries]
-    if: ${{ !cancelled() && needs.go-release.result == 'success' && needs.build-binaries.result == 'success' }}
+    needs: [gate, go-release, build-binaries]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go_sha != '' && needs.go-release.result == 'success' && needs.build-binaries.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -324,6 +359,8 @@ jobs:
           fi
 
       - name: Add verification instructions to the release notes
+        env:
+          GO_SHA: ${{ needs.gate.outputs.go_sha }}
         run: |
           marker='<!-- vitni-verify-binaries -->'
           body=$(gh release view "$TAG" --json body --jq .body)
@@ -331,13 +368,14 @@ jobs:
             echo "notes already carry the verification section"
             exit 0
           fi
-          # Name the Go version the binaries were built with, read from the tag.
-          if ! pin=$(gh api "repos/$GH_REPO/contents/go/release-toolchain?ref=$TAG" -H "Accept: application/vnd.github.raw"); then
-            echo "::error::could not read go/release-toolchain at $TAG: $pin"
+          # Name the Go version the binaries were built with, read at the commit
+          # they were built from, so a moved tag cannot make the two disagree.
+          if ! pin=$(gh api "repos/$GH_REPO/contents/go/release-toolchain?ref=$GO_SHA" -H "Accept: application/vnd.github.raw"); then
+            echo "::error::could not read go/release-toolchain at $GO_SHA ($TAG): $pin"
             exit 1
           fi
           if [[ ! $pin =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::go/release-toolchain at $TAG is not X.Y.Z: '$pin'"
+            echo "::error::go/release-toolchain at $GO_SHA ($TAG) is not X.Y.Z: '$pin'"
             exit 1
           fi
           {
@@ -352,9 +390,29 @@ jobs:
             printf '%s\n' '```sh'
             printf '%s\n' "grep ' <file>\$' SHA256SUMS | shasum -a 256 -c -"
             printf '%s\n\n' '```'
-            printf '%s\n\n' 'Or verify the build provenance, which shows the file was built by this workflow from the tagged commit:'
+            printf '%s\n\n' "Or verify the build provenance, which shows the file was built by this repository's release workflow. The commit it names is the one the workflow run started from. For binaries attached later by hand that is not the tagged commit; rebuild with the script above to check the file against the tag."
             printf '%s\n' '```sh'
             printf '%s\n' 'gh attestation verify <file> --repo Daily-Nerd/vitni'
             printf '%s\n' '```'
           } > notes.md
           gh release edit "$TAG" --notes-file notes.md
+
+  # 8. A skipped job counts as success, so a run can end green with part of the
+  #    release missing. This fails the run unless everything it was asked to
+  #    publish ended in success. A new job must join `needs`.
+  release-complete:
+    needs: [dispatch-inputs, release-please, gate, publish-npm, tag-go, go-release, build-binaries, release-assets]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Everything this run was asked to publish is published
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          PUBLISH_REF: ${{ github.event.inputs.publish_ref }}
+          GO_TAG: ${{ github.event.inputs.go_tag }}
+        run: node conformance/release-gate.mjs complete

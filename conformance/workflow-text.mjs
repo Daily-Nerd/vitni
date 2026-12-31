@@ -21,6 +21,14 @@ export function stepNamed(text, name) {
   return found[0];
 }
 
+// The `permissions:` block of a job text as an object, {} for `permissions: {}`.
+export function permissionsOf(text) {
+  if (/^    permissions: \{\}$/m.test(text)) return {};
+  const m = text.match(/^    permissions:\n((?:      .*\n)+)/m);
+  assert.ok(m, "the job states no permissions");
+  return Object.fromEntries([...m[1].matchAll(/^      ([a-z-]+): ([a-z]+)/gm)].map((p) => [p[1], p[2]]));
+}
+
 // The shell script of a step written as `run: |`.
 export function runScript(step) {
   const m = step.match(/^        run: \|\n((?:(?:          .*)?(?:\n|$))*)/m);
