@@ -1,0 +1,84 @@
+name: go-vuln
+
+# Looks for known vulnerabilities in the release toolchain and in the published
+# binary. The logic and its tests are in conformance/go-vuln.mjs.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+  # A pull request that moves the pin or changes the scan judges its own tree.
+  pull_request:
+    paths:
+      - "go/release-toolchain"
+      - ".github/workflows/go-vuln.yml"
+      - "conformance/go-vuln.mjs"
+      - "conformance/go-vuln.test.mjs"
+      - "conformance/go-vuln-workflow.test.mjs"
+      - "conformance/test-fixtures/go-vuln/**"
+
+permissions:
+  contents: read
+
+jobs:
+  # Fails when the code reaches an advisory, and when the scan did not
+  # demonstrably run.
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Every tag: the published release is scanned from the source of its tag.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/release-toolchain
+
+      - name: Install govulncheck (pinned)
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: Scan the release toolchain and the published binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+        run: node conformance/go-vuln.mjs scan
+
+      # Also after a failed scan: a reachable advisory fails the step above,
+      # and that is the result the issue most needs to carry.
+      - name: Hand the result to the report job
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-vuln-report
+          path: go-vuln.json
+          if-no-files-found: error
+
+  # The only job that can write. It runs on main only, with a checkout of main
+  # and first-party actions.
+  report:
+    needs: scan
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    concurrency: go-vuln-report
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # A scan that broke uploaded nothing, so this step fails and the issue
+      # stays as it is.
+      - name: Take the result of the scan
+        uses: actions/download-artifact@v8
+        with:
+          name: go-vuln-report
+
+      - name: Keep the tracking issue up to date
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSIGNEE: Kibukx
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node conformance/go-vuln.mjs report
