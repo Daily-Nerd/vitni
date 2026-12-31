@@ -146,8 +146,9 @@ Before anything is published, job `gate` takes the commit of the release,
 requires it to be on `main` and reads that commit's push run of
 `conformance.yml`. A successful run lets the release continue, any other result
 stops it. While the run is still going, or missing, or the API fails, the gate
-asks again every 15 seconds and gives up after 20 minutes. A stopped release
-leaves only the `v*` tag and its GitHub release, source only.
+asks again every 15 seconds and gives up after 20 minutes. A tag that does not
+exist is refused at once. A stopped release leaves only the `v*` tag and its
+GitHub release, source only.
 
 A dispatch of the release workflow takes `publish_ref` (a tag to publish to
 npm, which needs no `go/release-toolchain`) and `go_tag`. Both go through the
@@ -155,11 +156,17 @@ gate. With both set, one tag that does not pass blocks both.
 
 ### When the release gate stops a release
 
-- **The release-please job itself is red.** First check whether the `v*` release
-  exists. If it does, do not re-run the job: a re-run can end green with nothing
-  published. Use `publish_ref` for npm and the by-hand steps below for Go. If it
-  does not, nothing was released yet: choose **Re-run failed jobs** and check
-  that the release appears. The rest of the run then goes through the gate.
+GitHub documents that **Re-run failed jobs** also re-runs the jobs that depend
+on them but says nothing about skipped ones, so if the jobs below a failure do
+not start, use the dispatch and by-hand steps of this section.
+
+- **The release-please job itself is red.** First check whether the `v*`
+  release for the version in `ts/package.json` at that run's commit exists. If
+  it does, do not re-run the job: a re-run can end green with nothing
+  published. Use `publish_ref` for npm and the by-hand steps below for Go. If
+  it does not, nothing was released yet: choose **Re-run failed jobs** and
+  check that the release appears. The rest of the run should then go through
+  the gate.
 - **Flaky conformance run.** Re-run that conformance run. When it is green, open
   the `release` run and choose **Re-run failed jobs**, within 30 days of the
   run. Never **Re-run all jobs**: release-please finds nothing new to release,
@@ -172,9 +179,11 @@ gate. With both set, one tag that does not pass blocks both.
   `publish_ref=vX.Y.Z`.
 - **Only the binaries failed.** Re-run the failed jobs, or dispatch the release
   workflow with `go_tag=go/vX.Y.Z`.
-- **`tag-go` stopped halfway.** If the tag `go/vX.Y.Z` already exists, check
-  that `git rev-parse 'go/vX.Y.Z^{commit}'` is the release commit, run only the
-  `gh release create` command below, then dispatch `go_tag=go/vX.Y.Z`.
+- **`tag-go` stopped halfway.** Run `git fetch origin --tags` first, or a tag
+  that exists only on GitHub looks missing. If the tag `go/vX.Y.Z` already
+  exists, check that `git rev-parse 'go/vX.Y.Z^{commit}'` is the release
+  commit, run only the `gh release create` command below, then dispatch
+  `go_tag=go/vX.Y.Z`. If the tag does not exist, re-run the failed jobs.
 - **The gate itself blocks a good release**, because of a bug in the gate or
   because the 30 days are over. A re-run uses the old script, so fix the gate on
   `main` first. npm is covered by the `publish_ref` dispatch. For the Go module,
