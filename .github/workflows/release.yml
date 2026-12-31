@@ -27,7 +27,7 @@ env:
   # The one Go toolchain pin for the shipped binaries. Exact patch, so the same
   # version yields the same bytes on every run. Bump it deliberately, in its
   # own commit: a new toolchain changes every binary hash.
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
 
 jobs:
   # 0. A dispatch that names neither input would otherwise skip every job and
