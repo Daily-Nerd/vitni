@@ -9,7 +9,7 @@ authors: ["claude-code"]
 anchors:
   - path: go/cmd/vitni-verify/main_test.go
   - path: go/vitni_test.go
-  - pattern: "InputRaw\\s*!=\\s*\"\""
+  - pattern: 'InputRaw\s*!=\s*""'
 evidence:
   - note: "py-reference-verifier 0b: main_test.go chose stdin with `if v.InputRaw != \"\"`, so an empty-stdin vector fell through to v.Input (nil) and only passed by coincidence"
 expires:

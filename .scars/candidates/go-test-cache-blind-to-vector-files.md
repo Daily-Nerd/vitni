@@ -9,7 +9,7 @@ authors: ["claude-code"]
 anchors:
   - path: go/vitni_test.go
   - path: conformance/vectors/
-  - pattern: "go test \\./\\.\\.\\."
+  - pattern: 'go test \./\.\.\.'
 evidence:
   - pr: 60
   - note: "CI run 30894502466: TestVectors_SSEOutputsHash failed on a vector the implementer's local `go test ./...` had reported green — every local run after adding the vector was serving `(cached)` results"
