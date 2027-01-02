@@ -25,6 +25,16 @@
 //                                      holds stdout open
 //                          selfkill    kills itself with SIGKILL
 //                          flood       prints more than the harness buffers
+//                          late-flood  exits 0, leaving a child that prints more
+//                                      than the harness buffers once this one
+//                                      is gone
+//   FAKE_UNREAD_ON       the one subcommand answered without reading stdin
+//   FAKE_UNREAD_LINE     what that call prints
+//   FAKE_UNREAD          how it ends after printing:
+//                          answer      exits 0
+//                          exit3       writes to stderr and exits 3
+//                          selfkill    kills itself with SIGKILL
+//   FAKE_STDIN_LOG       append "<subcommand> <stdin is a regular file>" per call
 //   FAKE_NAME, FAKE_LOG  append "<name> <subcommand> <vector|->" to FAKE_LOG per call
 //
 // Modes:
@@ -44,7 +54,7 @@
 //
 // A vector may carry `fake_output` (any JSON value) which an answering fake
 // prints instead of the anchor; with neither, the fake prints invalid_input.
-import { appendFileSync, readFileSync, readdirSync, writeSync } from "node:fs";
+import { appendFileSync, fstatSync, readFileSync, readdirSync, writeSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,6 +65,19 @@ const DEFAULT_DECLARED = ["alg:ES256", "alg:EdDSA", "canon:b64-strict", "canon:j
 const declared = process.env.FAKE_DECLARED ? JSON.parse(process.env.FAKE_DECLARED) : DEFAULT_DECLARED;
 
 function out(text) { process.stdout.write(text + "\n"); }
+
+if (process.env.FAKE_STDIN_LOG) appendFileSync(process.env.FAKE_STDIN_LOG, `${sub} ${fstatSync(0).isFile()}\n`);
+
+// For late-flood: waits until the process argv[1] has exited and been reaped, so
+// that its status 0 is already recorded when the output overflows.
+const LATE_FLOOD = `
+  const parent = Number(process.argv[1]);
+  const give_up = Date.now() + 15000;
+  process.stdout.on("error", () => process.exit(0));
+  (function wait() {
+    try { process.kill(parent, 0); } catch { return process.stdout.write(Buffer.alloc(65 * 1024 * 1024, "x")); }
+    if (Date.now() < give_up) setTimeout(wait, 5);
+  })();`;
 
 // Called once per run, as soon as the fake knows which call it is serving.
 // Returns when the fake should go on and answer honestly.
@@ -69,6 +92,10 @@ async function called(vector) {
   if (how === "selfkill") process.kill(process.pid, "SIGKILL");
   if (how === "flood") {
     await new Promise((done) => process.stdout.write(Buffer.alloc(65 * 1024 * 1024, "x"), done));
+    process.exit(0);
+  }
+  if (how === "late-flood") {
+    spawn(process.execPath, ["-e", LATE_FLOOD, String(process.pid)], { stdio: ["ignore", "inherit", "ignore"] }).unref();
     process.exit(0);
   }
   writeSync(2, "fake: hanging\n");
@@ -87,6 +114,16 @@ if (sub === "profiles") {
   if (mode === "declare-unknown") list.push("alg:Nope");
   if (mode === "declare-nongating") list.push("binding:mcp");
   out(JSON.stringify(list.sort()));
+  process.exit(0);
+}
+
+// Ahead of the read: this call never touches stdin. writeSync, so the line is
+// out before the process ends.
+if (process.env.FAKE_UNREAD_ON === sub) {
+  const how = process.env.FAKE_UNREAD;
+  writeSync(1, process.env.FAKE_UNREAD_LINE + "\n");
+  if (how === "exit3") { writeSync(2, "fake: rejected early\n"); process.exit(3); }
+  if (how === "selfkill") process.kill(process.pid, "SIGKILL");
   process.exit(0);
 }
 

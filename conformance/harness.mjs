@@ -12,7 +12,8 @@
 //   REQUIRE_IMPLS  the impls that must have run (see requiredImpls)
 //   the vectors    each carries its own `profiles` (written by _profiles.py)
 // and the single thing it owns: the vector count (`vectors: N` in its output).
-import { readFileSync, readdirSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -84,6 +85,26 @@ class ImplTimeout extends Error {
   }
 }
 
+// An open descriptor, at offset 0, on a regular file holding `bytes`: what a
+// verifier gets as its stdin. A pipe would have the harness write while the
+// verifier runs, and that write fails or stalls on some platforms when the
+// verifier does not read all of it. The file and its directory are removed before
+// returning, so nothing is left however `spawnSync` or the run returns or throws;
+// the descriptor keeps the content readable until it is closed.
+function inputFile(bytes) {
+  let dir;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "vitni-stdin-"));
+    const path = join(dir, "stdin");
+    writeFileSync(path, bytes);
+    return openSync(path, "r");
+  } catch (e) {
+    throw new Error(`cannot write the verifier's input under ${tmpdir()}: ${e.message}`, { cause: e });
+  } finally {
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // stdout is captured as raw bytes and compared as bytes: decoding as UTF-8
 // first would turn an invalid byte (a raw 0xff echoed back by an impl) into
 // U+FFFD and hide the bug. Output that is not strict UTF-8 fails the vector.
@@ -94,11 +115,17 @@ function spawnImpl(impl, subcommand, stdin, cwd, { limitMs, vector }) {
   // verify-batch of 65536 results is about 2.4 MB) into a spawn error.
   // SIGKILL: spawnSync sends one signal and then waits, so a signal the child
   // can ignore would not end the wait.
+  const fd = inputFile(stdin);
   const started = Date.now();
-  const res = spawnSync(cmd, [...args, subcommand], {
-    cwd, input: stdin, env: { ...process.env, ...(impl.env ?? {}) }, maxBuffer: 64 * 1024 * 1024,
-    timeout: limitMs, killSignal: "SIGKILL",
-  });
+  let res;
+  try {
+    res = spawnSync(cmd, [...args, subcommand], {
+      cwd, stdio: [fd, "pipe", "pipe"], env: { ...process.env, ...(impl.env ?? {}) }, maxBuffer: 64 * 1024 * 1024,
+      timeout: limitMs, killSignal: "SIGKILL",
+    });
+  } finally {
+    closeSync(fd);
+  }
   const stderr = () => oneLine((res.stderr ?? "").toString("utf8").slice(0, 200));
   // Before `status`: a child that exited 0 while something it started still held
   // its output reports both.

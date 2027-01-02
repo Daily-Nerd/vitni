@@ -2,11 +2,11 @@
 // implementations. Each test seeds ONE defect and asserts the harness names it.
 //
 //   node --test conformance/
-import test from "node:test";
+import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, openSync, closeSync } from "node:fs";
+import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as harness from "./harness.mjs";
@@ -18,6 +18,18 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(HERE, "test-fixtures", "fake-impl.mjs");
 const CATALOG = JSON.parse(readFileSync(join(HERE, "test-fixtures", "catalog.json"), "utf8"));
 const ALL = ["alg:ES256", "alg:EdDSA", "canon:b64-strict", "canon:jcs"];
+
+// Every temporary folder this file makes comes from here and is removed when the
+// test that asked for it ends, whether it passed or not.
+const tempDirs = [];
+function tempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 function vec(name, command, profiles, anchor, extra = {}) {
   const v = { name, command, profiles, input: { n: name }, ...extra };
@@ -35,7 +47,7 @@ const BASE = [
 
 // impl: [name, mode, {declared?, env?}]
 function suite(vectors, impls, { floors, catalog = CATALOG, required, batchGuard, limitMs } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "vitni-harness-"));
+  const dir = tempDir("vitni-harness-");
   for (const v of vectors) writeFileSync(join(dir, `${v.name}.json`), JSON.stringify(v));
   const list = impls.map(([name, mode = "echo-anchor", cfg = {}]) => ({
     name,
@@ -226,7 +238,7 @@ test("S1.19 a vector no impl is in scope for is an orphan", () => {
 });
 
 test("S1.20 an unspawnable impl is a hard failure, never a skip", () => {
-  const dir = mkdtempSync(join(tmpdir(), "vitni-harness-"));
+  const dir = tempDir("vitni-harness-");
   writeFileSync(join(dir, "j1.json"), JSON.stringify(BASE[2]));
   const r = runSuite({
     impls: [{ name: "py", argv: ["/nonexistent/vitni-impl"], env: {} }],
@@ -388,7 +400,7 @@ const MUST_RETURN_MS = 30_000;
 // Two impls, one of which misbehaves on the call named by `on`. Every fake logs
 // its calls, so a test can see what was spawned after that one.
 function hangSuite(broken, how, on, { batchGuard, env = {} } = {}) {
-  const log = join(mkdtempSync(join(tmpdir(), "vitni-log-")), "calls");
+  const log = join(tempDir("vitni-log-"), "calls");
   const impls = ["a", "b"].map((name) => [name, "echo-anchor", {
     env: { FAKE_NAME: name, FAKE_LOG: log, ...env, ...(name === broken ? { FAKE_HANG: how, FAKE_HANG_ON: on } : {}) },
   }]);
@@ -442,7 +454,7 @@ test("with no limitMs, every verifier call carries the limit and SIGKILL", () =>
 });
 
 test("compare.mjs passes no limit of its own", () => {
-  const log = join(mkdtempSync(join(tmpdir(), "vitni-log-")), "spawns");
+  const log = join(tempDir("vitni-log-"), "spawns");
   const recorder = pathToFileURL(join(HERE, "test-fixtures", "spawn-recorder.mjs")).href;
   // GO_VERIFY is split on spaces, so no absolute path: compare.mjs runs its
   // verifiers from the repository root
@@ -511,7 +523,7 @@ test("a limitMs that would not bound a call is refused", () => {
 // A guard, true before there was any limit: it keeps the limit from being applied
 // as something other than a limit.
 test("guard: an answer that is slow but inside the limit passes", () => {
-  const dir = mkdtempSync(join(tmpdir(), "vitni-harness-"));
+  const dir = tempDir("vitni-harness-");
   writeFileSync(join(dir, "j1.json"), JSON.stringify(BASE[2]));
   const slow = `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     console.log(process.argv.at(-1) === "profiles" ? '["canon:jcs"]' : '{"canonical_hex":"31"}');`;
@@ -543,7 +555,7 @@ test("a declaration that fails counts nothing as passed", () => {
 });
 
 test("guard: two vectors under one name both count in a clean run", () => {
-  const dir = mkdtempSync(join(tmpdir(), "vitni-harness-"));
+  const dir = tempDir("vitni-harness-");
   for (const file of ["j1", "j2"]) writeFileSync(join(dir, `${file}.json`), JSON.stringify(BASE[2]));
   const r = runSuite({
     impls: ["a", "b"].map((name) => ({ name, argv: [process.execPath, FAKE, "echo-anchor"], env: { FAKE_VECTORS: dir } })),
@@ -580,4 +592,164 @@ test("every direct verifier call in live.test.mjs carries the limit and SIGKILL"
     assert.match(call, /\btimeout: SPAWN_LIMIT_MS\b/, call);
     assert.match(call, /\bkillSignal: "SIGKILL"/, call);
   }
+});
+
+// The input of a call is a regular file on the verifier's stdin, so a verifier
+// that leaves it unread (CONTRACT, "How the harness gives the input") changes
+// nothing about the call. Big enough that no pipe buffer would hold it.
+const PAD = "a".repeat(8 << 20);
+const DECLINE = '{"error":"unsupported_profile","profile":"cmd:jcs"}';
+
+// b ends its call for the vector `big` as `how` says, printing `line`, with stdin
+// unread. a is honest.
+function unreadSuite(how, line, { command = "jcs", anchor = { canonical_hex: "31" } } = {}) {
+  const big = vec("big", command, ["canon:jcs"], anchor, { input: { n: "big", pad: PAD } });
+  const env = { FAKE_UNREAD_ON: command, FAKE_UNREAD: how, FAKE_UNREAD_LINE: line };
+  const others = BASE.filter((v) => v.command !== command);
+  return suite([...others, big], [["a"], ["b", "echo-anchor", { env }]], { floors: { a: "all", b: 0 } });
+}
+
+test("unread stdin: a correct decline passes", () => {
+  assert.deepEqual(unreadSuite("answer", DECLINE).failures, []);
+});
+
+test("unread stdin: a correct unsupported_command passes", () => {
+  const r = unreadSuite("answer", '{"error":"unsupported_command"}', { command: "nope", anchor: { error: "unsupported_command" } });
+  assert.deepEqual(r.failures, []);
+});
+
+test("unread stdin: a non-zero exit is reported as the exit, with stderr", () => {
+  assertFails(unreadSuite("exit3", DECLINE), /^RUNERR big: a=ok b=exit 3: fake: rejected early$/);
+});
+
+test("unread stdin: a signal is reported as the signal", () => {
+  assertFails(unreadSuite("selfkill", DECLINE), /^RUNERR big: a=ok b=killed by SIGKILL/);
+});
+
+test("unread stdin: a wrong answer still fails", () => {
+  assertFails(unreadSuite("answer", '{"canonical_hex":"32"}'), /^DIVERGE big a vs b/);
+});
+
+test("unread stdin: a decline that is not the exact bytes is BADDECLINE", () => {
+  assertFails(unreadSuite("answer", '{"profile":"cmd:jcs","error":"unsupported_profile"}'), /^BADDECLINE big b/);
+});
+
+test("unread stdin: a verify-batch decline passes", () => {
+  const big = vec("big", "verify", ["canon:jcs"], { valid: true }, { input: { n: "big", pad: PAD } });
+  const env = {
+    FAKE_BATCH: "honest", FAKE_UNREAD_ON: "verify-batch", FAKE_UNREAD: "answer",
+    FAKE_UNREAD_LINE: '{"error":"unsupported_profile","profile":"cmd:verify-batch"}',
+  };
+  const r = suite([...BASE, big], [["a", "echo-anchor", { env: { FAKE_BATCH: "honest" } }], ["b", "echo-anchor", { env }]], { batchGuard: true });
+  assert.deepEqual(r.failures, []);
+});
+
+test("every call gives the verifier a regular file on stdin", () => {
+  const log = join(tempDir("vitni-log-"), "stdin");
+  const env = { FAKE_BATCH: "honest", FAKE_STDIN_LOG: log };
+  const r = suite(BASE, [["a", "echo-anchor", { env }]], { batchGuard: true });
+  assert.deepEqual(r.failures, []);
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  for (const sub of ["profiles", "jcs", "verify-batch"]) assert.ok(calls.some((c) => c.startsWith(`${sub} `)), `no ${sub} call`);
+  assert.deepEqual(calls.filter((c) => !c.endsWith(" true")), []);
+});
+
+// The error arrives after the verifier has exited 0, so only the error says that
+// the output is not the verifier's answer.
+test("an error that comes with exit status 0 still fails the call", () => {
+  const control = spawnSync(process.execPath, [FAKE, "echo-anchor", "profiles"], {
+    env: { ...process.env, FAKE_HANG_ON: "profiles", FAKE_HANG: "late-flood" }, maxBuffer: 64 * 1024 * 1024, timeout: MUST_RETURN_MS,
+  });
+  assert.deepEqual([control.status, control.error?.code], [0, "ENOBUFS"], "control: exit 0 and an error");
+  const r = hangSuite("b", "late-flood", "verify:ed1");
+  assertFails(r, /^RUNERR ed1: a=ok b=ENOBUFS: /);
+});
+
+// Runs `run` with the temporary directory pointed at `dir`.
+function withTmpdir(dir, run) {
+  const before = process.env.TMPDIR;
+  process.env.TMPDIR = dir;
+  try {
+    return run();
+  } finally {
+    if (before === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = before;
+  }
+}
+
+// A runSuite over the BASE vectors whose temporary directory is its own, and what
+// is in that directory afterwards.
+function leftAfter(impls, options = {}) {
+  const vectorsDir = tempDir("vitni-harness-");
+  for (const v of BASE) writeFileSync(join(vectorsDir, `${v.name}.json`), JSON.stringify(v));
+  const own = tempDir("vitni-own-");
+  const list = impls.map(([name, env = {}, argv]) => ({
+    name, argv: argv ?? [process.execPath, FAKE, "echo-anchor"], env: { FAKE_VECTORS: vectorsDir, ...env },
+  }));
+  let result, error;
+  withTmpdir(own, () => {
+    try {
+      result = runSuite({ impls: list, vectorsDir, catalog: CATALOG, floors: Object.fromEntries(list.map((i) => [i.name, "all"])), ...options });
+    } catch (e) {
+      error = e;
+    }
+  });
+  return { result, error, left: readdirSync(own) };
+}
+
+test("a run leaves nothing in the temporary directory", () => {
+  const { result, left } = leftAfter([["a"], ["b"]]);
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(left, []);
+});
+
+test("a run that a timeout ends leaves nothing in the temporary directory", () => {
+  const { result, left } = leftAfter([["a", { FAKE_HANG_ON: "verify:ed1", FAKE_HANG: "sleep" }]], { limitMs: LIMIT_MS });
+  assert.match(result.failures.join("\n"), /^TIMEOUT a verify ed1/);
+  assert.deepEqual(left, []);
+});
+
+test("a run that throws leaves nothing in the temporary directory", () => {
+  const { error, left } = leftAfter([["a", {}, ["a\0b"]]]);
+  assert.match(String(error), /null bytes/);
+  assert.deepEqual(left, []);
+});
+
+test("an input that cannot be written ends the run and names why", () => {
+  const missing = join(tempDir("vitni-own-"), "missing");
+  const { dir } = suite(BASE, TWO);
+  const impls = [{ name: "a", argv: [process.execPath, FAKE, "echo-anchor"], env: { FAKE_VECTORS: dir } }];
+  withTmpdir(missing, () => {
+    assert.throws(() => runSuite({ impls, vectorsDir: dir, catalog: CATALOG, floors: { a: "all" } }),
+      /cannot write the verifier's input under .*missing.*ENOENT/);
+  });
+});
+
+// A new descriptor takes the lowest free number, so one left open by a run
+// moves this.
+function lowestFreeFd() {
+  const fd = openSync(devNull, "r");
+  closeSync(fd);
+  return fd;
+}
+
+test("a run leaves no file descriptor open", () => {
+  const before = lowestFreeFd();
+  const { result } = leftAfter([["a"], ["b"]]);
+  assert.deepEqual(result.failures, []);
+  assert.equal(lowestFreeFd(), before);
+});
+
+test("a run that a timeout ends leaves no file descriptor open", () => {
+  const before = lowestFreeFd();
+  const { result } = leftAfter([["a", { FAKE_HANG_ON: "verify:ed1", FAKE_HANG: "sleep" }]], { limitMs: LIMIT_MS });
+  assert.match(result.failures.join("\n"), /^TIMEOUT a verify ed1/);
+  assert.equal(lowestFreeFd(), before);
+});
+
+test("a run that throws leaves no file descriptor open", () => {
+  const before = lowestFreeFd();
+  const { error } = leftAfter([["a", {}, ["a\0b"]]]);
+  assert.match(String(error), /null bytes/);
+  assert.equal(lowestFreeFd(), before);
 });
