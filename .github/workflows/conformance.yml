@@ -192,6 +192,15 @@ jobs:
           flags: py
           fail_ci_if_error: false
 
+      # Here and not in a job of its own: the ruleset on main requires
+      # cross-impl, so a scar that lint calls an error blocks the merge. Last, so
+      # this third-party tool runs after every other gate of the job. It is
+      # skipped only when an earlier step failed or the run was cancelled, and
+      # the job does not end green in either case.
+      # Errors fail; warnings are printed and pass. CONTRIBUTING.md owns the pin.
+      - name: Scar lint
+        run: uvx --exclude-newer 2027-01-01T00:00:00Z --from scar-cli==0.43.0 scar lint
+
   # The oldest Go that go/go.mod promises to support. GOTOOLCHAIN=local keeps a
   # newer toolchain from being fetched to stand in for it.
   go-minimum:

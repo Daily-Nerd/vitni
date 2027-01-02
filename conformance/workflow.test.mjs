@@ -166,3 +166,36 @@ test("conformance.yml skips no job or step, except nothing stops the coverage up
 test("conformance.yml never points the harness at another Go verifier", () => {
   assert.doesNotMatch(WORKFLOW, /GO_VERIFY/);
 });
+
+// The lint gates only from inside a required check. The ruleset on main requires
+// cross-impl and go-minimum, and a new job would not block a merge.
+test("cross-impl ends with the scar lint, pinned by version and date, and the step is nothing but that command", () => {
+  const pin = CONTRIBUTING.match(/uvx --exclude-newer (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) --from scar-cli==(\d+\.\d+\.\d+) scar lint/);
+  assert.ok(pin, "CONTRIBUTING.md owns the scar-cli pin: one exact version and the date its dependencies are resolved at");
+  // Last, so the third-party tool runs after every gate of the job. Whole-step
+  // equality: no if, env, shell, working-directory, continue-on-error, `|| true`
+  // or extra flag can be added without failing here.
+  assert.equal(stepsOf(jobText(WORKFLOW, "cross-impl")).at(-1).trimEnd(),
+    `      - name: Scar lint\n        run: uvx --exclude-newer ${pin[1]} --from scar-cli==${pin[2]} scar lint`);
+});
+
+// Shapes, compared whole: a new key, filter or block fails however it is spelled.
+const CODE = WORKFLOW.split("\n").filter((l) => !/^\s*(#|$)/.test(l)).join("\n") + "\n";
+
+test("cross-impl runs for every pull request and every push to main", () => {
+  assert.deepEqual(CODE.match(/^\S.*$/gm), ["name: conformance", "on:", "permissions:", "jobs:"]);
+  assert.equal(CODE.match(/^on:\n((?: .*\n)*)/m)[1], "  push:\n    branches: [main]\n  pull_request:\n");
+});
+
+test("the cross-impl job has exactly its keys and its environment", () => {
+  // A skipped job counts as success, and job settings can redirect uvx or `run`.
+  const j = jobText(WORKFLOW, "cross-impl");
+  assert.deepEqual(j.match(/^    \S.*$/gm), ["    runs-on: ubuntu-latest", "    env:", "    steps:"]);
+  assert.equal(j.match(/^    env:\n((?:      .*\n)*)/m)[1], "      UV_PYTHON_DOWNLOADS: never\n");
+});
+
+test("cross-impl checks out the commit under test, once", () => {
+  const j = jobText(WORKFLOW, "cross-impl");
+  assert.equal(stepsOf(j)[0].trimEnd(), "      - uses: actions/checkout@v4");
+  assert.equal(j.match(/actions\/checkout@/g).length, 1);
+});

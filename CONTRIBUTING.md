@@ -121,6 +121,23 @@ the minimum Go of `go/go.mod` (`go-minimum`) and the PR convention check
 Scars-only PRs (`.scars/` moves) skip the issue gates; release-please PRs are
 exempt entirely.
 
+`cross-impl` also lints the scars, on every PR (scars-only ones included) and on
+every push to `main`. Errors fail the job; warnings are printed and pass. The
+command, which also runs locally:
+
+```sh
+uvx --exclude-newer 2027-01-01T00:00:00Z --from scar-cli==0.43.0 scar lint
+```
+
+The date freezes the tool's dependencies. Move it together with the version.
+
+Lint reads only `.scars/*.md` and `.scars/candidates/*.md` at the repo root, and
+at the top level it skips `README.md`, `template.md` and names starting with `_`.
+A scar anywhere else would pass unread, so `conformance/scar-files.test.mjs` fails
+on any other tracked file under a `.scars` directory. The support files
+`README.md`, `template.md`, `config.json` and `candidates/.gitkeep` are allowed
+and never linted, so a scar must not live in one of them.
+
 ### Pipeline invariants
 
 What the pipeline promises. A change to a workflow or to the build must keep
@@ -138,6 +155,7 @@ every row true, or change the row in the same pull request.
 | I8 | The token with which `go-vuln.yml` writes issues shares no job with pull request code or a third-party tool. | its own job `report`, on `main` only. The limit: anyone with push access can edit `go-vuln.yml` on a branch and give a job `issues: write`, which a fork cannot. | `conformance/go-vuln-workflow.test.mjs` |
 | I9 | A release run fails unless every job that publishes what it was asked for ended in success. | job `release-complete` | `conformance/release-gate.test.mjs`; `conformance/release-workflow.test.mjs` |
 | I10 | A scan result that is missing, malformed or has a subject not judged never changes the tracking issue. | the report in `conformance/go-vuln.mjs` | `conformance/go-vuln.test.mjs` |
+| I11 | A scar or scar candidate that `scar lint` reports as an error cannot be merged into `main`, and no tracked file under a `.scars` directory goes unread, other than the support files `README.md`, `template.md`, `config.json` and `candidates/.gitkeep`. The limits: the earlier steps of `cross-impl` run code from the pull request, which could delete the scars or shadow `uvx`; and a pull request runs its own copy of the workflow and of the tests, so an edit to the workflow alone can skip the step or the tests. Only review stops these. | `scar lint` as the last step of `cross-impl`, a required check; `conformance/scar-files.test.mjs` for unread files | `conformance/workflow.test.mjs` (the step is present, last, pinned and not softened); `conformance/scar-files.test.mjs` |
 
 ## Vulnerability scan
 
