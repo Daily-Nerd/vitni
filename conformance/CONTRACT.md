@@ -21,7 +21,7 @@ vitni-verify <command> < input.json        # input JSON on stdin
 ```
 
 Every conforming verifier MUST:
-- Read the entire stdin as the input JSON object.
+- Judge the whole of stdin as the input JSON object: an answer to a command the verifier runs MUST be the answer for all of its bytes, never for a prefix of them. A verifier does not need to read stdin for a missing or unknown command, a whole-command decline or `profiles`.
 - Emit output as **JCS-canonical JSON** (so the harness can compare bytes directly), UTF-8, single `\n` terminator.
 - Be deterministic. No timestamps, no randomness in output.
 - Never print logs/banners to stdout (use stderr if needed).
@@ -352,7 +352,7 @@ Python implements this command on top of its `verify()`.
 - A vector pins its stdin in EXACTLY ONE of three forms; a vector with none or several is a bad vector:
   - `input`: structured JSON, serialized by the harness.
   - `input_raw`: the exact stdin text, verbatim (duplicate keys, escape text such as `\ud800` as six ASCII characters).
-  - `input_raw_b64`: standard base64 of the exact stdin BYTES, for what a JSON string cannot carry (invalid UTF-8, a BOM followed by text, NUL). The harness, the Go CLI test and the TS test decode it to bytes and pipe them unmodified.
+  - `input_raw_b64`: standard base64 of the exact stdin BYTES, for what a JSON string cannot carry (invalid UTF-8, a BOM followed by text, NUL). The harness, the Go CLI test and the TS test decode it to bytes and pass them on unmodified.
   A present-but-empty `input_raw` or `input_raw_b64` is EMPTY stdin, never "absent".
 - `profiles` is the atoms the vector needs (see Profiles above). It sits right after `command`, is computed by the generator, and the harness rejects a vector without it, with an unknown atom, or with a stored `cmd:` atom.
 - The harness captures stdout as bytes and compares bytes. Output that is not strict UTF-8 fails the vector (`NON-UTF8-OUTPUT`) instead of being repaired to U+FFFD.
@@ -361,7 +361,9 @@ Python implements this command on top of its `verify()`.
 - When `anchor` is absent, the harness asserts only that at least two implementations answer and agree with each other (catches ambiguity; does not catch both-wrong-the-same-way, which is what anchors are for).
 
 ## Harness output
-`conformance/compare.mjs` prints the registered implementations (`impls: go ts`), a coverage matrix (answered over total per vector group and implementation), one line per failure naming the vector or atom, `vectors: N`, and `N/N passed.`. A run stopped by a timeout or by a declaration failure prints an empty coverage table. Failure kinds include `DIVERGE` (two answering implementations disagree), `ANCHOR-FAIL`, `NOANCHOR` (an error output with no anchor), `SILENT-ANSWER`, `EMPTY-OUTPUT`, `BADDECLINE`, `NONUNIFORM`, `ORPHAN` (no implementation answered), `DEAD-PROFILE`, `FLOOR-BREACH`, `IMPL-MISSING`, `IMPL-UNSPAWNABLE`, `TIMEOUT`, and for the `verify-batch` drift guard `BATCH-DRIFT`, `BATCH-RUNERR` and `BATCH-VACUOUS`. Exit 0 only when there is no failure line; otherwise exit 1.
+`conformance/compare.mjs` prints the registered implementations (`impls: go ts`), a coverage matrix (answered over total per vector group and implementation), one line per failure naming the vector or atom, `vectors: N`, and `N/N passed.`. A run stopped by a timeout or by a declaration failure prints an empty coverage table. Failure kinds include `DIVERGE` (two answering implementations disagree), `ANCHOR-FAIL`, `NOANCHOR` (an error output with no anchor), `SILENT-ANSWER`, `EMPTY-OUTPUT`, `BADDECLINE`, `NONUNIFORM`, `ORPHAN` (no implementation answered), `DEAD-PROFILE`, `FLOOR-BREACH`, `IMPL-MISSING`, `IMPL-UNSPAWNABLE`, `TIMEOUT`, and for the `verify-batch` drift guard `BATCH-DRIFT`, `BATCH-RUNERR` and `BATCH-VACUOUS`. Exit 0 only when there is no failure line; otherwise exit 1. A temporary directory that is missing, unwritable or full, so that an input cannot be written, ends the run with an error on stderr and no report: exit 1, never a pass.
+
+**How the harness gives the input.** For every verifier call the harness writes the input to a regular file and gives that file to the verifier as its stdin. It writes nothing to the verifier through a pipe, so leaving stdin unread has no effect on the call. Nor does it test that a verifier reads to the end of stdin: one read of a file can return the whole input, so a verifier that reads only once can pass here and still judge a prefix of what a caller pipes to it, which "Judge the whole of stdin" above forbids. A verifier MUST NOT require stdin to be a pipe. A caller that does write to a verifier through a pipe should expect that the write can fail, for example with `EPIPE`, when the verifier does not read all of it.
 
 **Time limit.** Every verifier call the harness makes is abandoned at 120 s, its direct child SIGKILLed (in the grandchild case, where the child has exited and something it started still holds its output, nothing is left to kill). The first such timeout ends the run: a `TIMEOUT` line names the implementation, the command and the vector (`-` for `profiles`), and nothing is spawned after it. A verifier that builds or downloads something on its first call can exceed the limit. For a command run through uv, a held uv cache lock is one known candidate. A process the abandoned call had started may still be running. In `N/N passed.`, passed means judged by the main loop and not failed, so a run that ends early never counts a vector it did not get to.
 
