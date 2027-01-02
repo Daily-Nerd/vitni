@@ -4,6 +4,13 @@ All notable changes to vitni are documented here. Format: [Keep a Changelog](htt
 
 > **One version, one changelog.** vitni ships the Go module and the npm package (`@daily-nerd/vitni`) in lockstep under a single version — any change to either implementation bumps it. release-please generates entries here from conventional commits. The `0.2.0`–`0.2.1` entries (the npm-only transition releases) live in git history — `git show v0.2.2:ts/CHANGELOG.md`; unified history resumes from `0.2.2`.
 
+## [0.7.4](https://github.com/Daily-Nerd/vitni/compare/v0.7.3...v0.7.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* **conformance:** a verifier that never exits no longer blocks the harness ([#116](https://github.com/Daily-Nerd/vitni/issues/116)) ([0f25e68](https://github.com/Daily-Nerd/vitni/commit/0f25e686c8e39e72af97f11a5890d1dc75dd8585))
+
 ## [0.7.3](https://github.com/Daily-Nerd/vitni/compare/v0.7.2...v0.7.3) (2026-12-31)
 
 
