@@ -12,6 +12,11 @@ authors: ["claude-code"]   # reviewer added at promotion
 anchors:
   - path: src/module/      # file or directory this protects
   - pattern: "regex"       # optional: fires when matching code appears in ANY new/edited file
+  # A pattern is read as written, not YAML-unescaped, so one backslash escapes.
+  # Lint rejects a doubled backslash before a regex metacharacter such as . or (.
+  # To match "go test ./..." write the line below (without the leading "# ").
+  # Keep the quotes, or a trailing comment joins the pattern.
+  # - pattern: 'go test \./\.\.\.'
 evidence:
   - commit: abc1234        # at least one receipt: commit, pr, incident, or note
 expires:
