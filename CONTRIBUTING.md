@@ -219,6 +219,9 @@ asks again every 15 seconds and gives up after 20 minutes. A tag that does not
 exist is refused at once. A stopped release leaves only the `v*` tag and its
 GitHub release, source only.
 
+Not yet seen in a real release: the gate waiting for a conformance run that is
+still in progress. On 0.7.4 that run had finished before the gate asked.
+
 A dispatch of the release workflow takes `publish_ref` (a tag to publish to
 npm, which needs no `go/release-toolchain`) and `go_tag`. Both go through the
 gate. With both set, one tag that does not pass blocks both.
@@ -226,16 +229,32 @@ gate. With both set, one tag that does not pass blocks both.
 ### When the release gate stops a release
 
 GitHub documents that **Re-run failed jobs** also re-runs the jobs that depend
-on them but says nothing about skipped ones, so if the jobs below a failure do
-not start, use the dispatch and by-hand steps of this section.
+on them but says nothing about skipped ones. On 0.7.4 it did start them: the
+`release-please` job failed, the gate and every publishing job were skipped,
+and the re-run ran them all. That is one observation, so if the jobs below a
+failure do not start, use the dispatch and by-hand steps of this section.
+
+On the failed attempt of 0.7.4, `release-complete` was green, because it
+expects nothing when no release was reported. Do not read it as proof of a
+release.
 
 - **The release-please job itself is red.** First check whether the `v*`
-  release for the version in `ts/package.json` at that run's commit exists. If
-  it does, do not re-run the job: a re-run can end green with nothing
-  published. Use `publish_ref` for npm and the by-hand steps below for Go. If
-  it does not, nothing was released yet: choose **Re-run failed jobs** and
-  check that the release appears. The rest of the run should then go through
-  the gate.
+  release for the version in `ts/package.json` at that run's commit exists
+  (`gh release view vX.Y.Z -R Daily-Nerd/vitni`; only `release not found`
+  means it does not exist). Check the release, not the tag: the job can
+  leave the tag without a release. On 0.7.4 it failed right after
+  `Creating 1 releases` with `release-please failed:` and an empty message. It
+  left the tag `v0.7.4` on the release commit, no GitHub release, and the
+  release pull request still labelled `autorelease: pending`. The cause is
+  unknown. The action prints only the error's message, so the HTTP status
+  was not logged, and release-please does not retry the create-release call.
+  If the release exists, do not re-run the job: a re-run can end green with
+  nothing published. Use `publish_ref` for npm and the by-hand steps below for
+  Go. If
+  it does not, nothing was released yet: re-run the failed jobs with
+  `gh run rerun <run id> --failed --debug` (`--debug` adds step debug logging,
+  not the HTTP status) and check that the release appears.
+  The rest of the run should then go through the gate.
 - **Flaky conformance run.** Re-run that conformance run. When it is green, open
   the `release` run and choose **Re-run failed jobs**, within 30 days of the
   run. Never **Re-run all jobs**: release-please finds nothing new to release,
