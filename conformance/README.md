@@ -60,7 +60,10 @@ per failure (`DIVERGE`, `ANCHOR-FAIL`, `NOANCHOR`, `SILENT-ANSWER`,
 The run covers Go and TypeScript, plus Python when `PY_VERIFY` is set. To make an
 implementation mandatory, list it in `REQUIRE_IMPLS` (comma separated, for example
 `REQUIRE_IMPLS=go,ts,py`): a listed implementation that did not run is an
-`IMPL-MISSING` failure. `node --test conformance/*.test.mjs` runs the harness
+`IMPL-MISSING` failure. Every verifier call is abandoned at 120 s, its direct
+child SIGKILLed (in the grandchild case nothing is left to kill), and the first
+such timeout ends the run with a `TIMEOUT` line (see
+[`CONTRACT.md`](CONTRACT.md)). `node --test conformance/*.test.mjs` runs the harness
 self-tests against fake implementations, and `uv run --no-project python conformance/vectors/test_profiles.py`
 tests the tagger.
 

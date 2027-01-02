@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as releaseGate from "./release-gate.mjs";
 import { jobText, stepNamed, stepsOf } from "./workflow-text.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -190,7 +191,7 @@ test("cross-impl runs for every pull request and every push to main", () => {
 test("the cross-impl job has exactly its keys and its environment", () => {
   // A skipped job counts as success, and job settings can redirect uvx or `run`.
   const j = jobText(WORKFLOW, "cross-impl");
-  assert.deepEqual(j.match(/^    \S.*$/gm), ["    runs-on: ubuntu-latest", "    env:", "    steps:"]);
+  assert.deepEqual(j.match(/^    \S.*$/gm), ["    runs-on: ubuntu-latest", "    timeout-minutes: 15", "    env:", "    steps:"]);
   assert.equal(j.match(/^    env:\n((?:      .*\n)*)/m)[1], "      UV_PYTHON_DOWNLOADS: never\n");
 });
 
@@ -198,4 +199,44 @@ test("cross-impl checks out the commit under test, once", () => {
   const j = jobText(WORKFLOW, "cross-impl");
   assert.equal(stepsOf(j)[0].trimEnd(), "      - uses: actions/checkout@v4");
   assert.equal(j.match(/actions\/checkout@/g).length, 1);
+});
+
+// Without a limit of its own a job runs for GitHub's default of 360 minutes.
+// A job is any key two spaces in under `jobs:`, however its line ends, and its
+// limit is the key four spaces in (a step's own timeout does not count).
+function jobLimits(workflow) {
+  const jobs = workflow.split(/^jobs:.*$/m)[1]?.split(/^(?=\S(?<!#))/m)[0] ?? "";
+  return jobs.split(/^(?=  [^\s#])/m).filter((block) => /^  [^\s#]/.test(block)).map((block) => ({
+    job: block.match(/^  ([^:\n]+):/)?.[1],
+    minutes: Number(block.match(/^    timeout-minutes: (\d+)\s*$/m)?.[1] ?? NaN),
+  }));
+}
+const bounded = ({ minutes }) => minutes >= 1 && minutes <= 30;
+
+test("the job limit check sees a job without one", () => {
+  const synthetic = [
+    "on:", "  push:", "jobs:",
+    "  has-one:", "    timeout-minutes: 5",
+    "# a comment at the margin", "",
+    "  has-none: # trailing comment", "    steps:", "      - run: x", "        timeout-minutes: 5",
+    "  too-long:", "    timeout-minutes: 360", "",
+  ].join("\n");
+  assert.deepEqual(jobLimits(synthetic).map((j) => j.job), ["has-one", "has-none", "too-long"]);
+  assert.deepEqual(jobLimits(synthetic).filter((j) => !bounded(j)).map((j) => j.job), ["has-none", "too-long"]);
+});
+
+test("every job of every workflow has a time limit of at most 30 minutes", () => {
+  const workflows = GITHUB_FILES.filter(([f]) => /^workflows[\\/].*\.ya?ml$/.test(f));
+  const counts = Object.fromEntries(workflows.map(([f, text]) => [f.slice("workflows/".length), jobLimits(text).length]));
+  assert.deepEqual(counts, { "conformance.yml": 2, "go-vuln.yml": 2, "pr-validation.yml": 1, "release.yml": 9 });
+  for (const [file, text] of workflows) {
+    assert.deepEqual(jobLimits(text).filter((j) => !bounded(j)), [], file);
+  }
+});
+
+test("the release gate job outlives the gate's own deadline, so the gate says why it stopped", () => {
+  const release = readFileSync(join(GITHUB_DIR, "workflows", "release.yml"), "utf8");
+  const gate = jobLimits(release).find((j) => j.job === "gate");
+  assert.equal(typeof releaseGate.DEADLINE_MS, "number", "release-gate.mjs exports its deadline");
+  assert.ok(gate.minutes * 60_000 > releaseGate.DEADLINE_MS, `gate has ${gate.minutes} minutes`);
 });

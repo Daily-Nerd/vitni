@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultImpls, DEFAULT_VECTORS, ROOT } from "./harness.mjs";
+import { defaultImpls, DEFAULT_VECTORS, ROOT, SPAWN_LIMIT_MS } from "./harness.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CATALOG = JSON.parse(readFileSync(join(HERE, "profiles.json"), "utf8"));
@@ -25,7 +25,9 @@ test("S1.9 Go and TS declare exactly the catalog's gating atoms, with empty stdi
   const expected = JSON.stringify(GATING) + "\n";
   for (const impl of defaultImpls({})) {
     const [cmd, ...args] = impl.argv;
-    const r = spawnSync(cmd, [...args, "profiles"], { cwd: ROOT, input: Buffer.alloc(0) });
+    const r = spawnSync(cmd, [...args, "profiles"], {
+      cwd: ROOT, input: Buffer.alloc(0), timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL",
+    });
     assert.equal(r.status, 0, impl.name);
     assert.equal(r.stdout.toString("utf8"), expected, impl.name);
   }
@@ -35,7 +37,9 @@ test("FX every impl answers an empty command argument unsupported_command and no
   requireBuilt();
   const run = (impl, extra) => {
     const [cmd, ...args] = impl.argv;
-    return spawnSync(cmd, [...args, ...extra], { cwd: ROOT, input: Buffer.from("{}") }).stdout.toString("utf8");
+    return spawnSync(cmd, [...args, ...extra], {
+      cwd: ROOT, input: Buffer.from("{}"), timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL",
+    }).stdout.toString("utf8");
   };
   const py = { name: "py", argv: PY_VERIFY.split(/\s+/) };
   for (const impl of [...defaultImpls({}), py]) {

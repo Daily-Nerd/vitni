@@ -14,7 +14,7 @@ import { appendFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const RETRY_MS = 15_000;
-const DEADLINE_MS = 20 * 60_000;
+export const DEADLINE_MS = 20 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
 const RECOVERY = "See CONTRIBUTING.md, 'When the release gate stops a release'.";
 
