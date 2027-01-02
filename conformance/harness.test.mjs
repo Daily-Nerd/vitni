@@ -4,11 +4,15 @@
 //   node --test conformance/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { runSuite, formatReport, requiredImpls } from "./harness.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import * as harness from "./harness.mjs";
+import { recordSpawns } from "./test-fixtures/spawn-recorder.mjs";
+
+const { runSuite, formatReport, requiredImpls } = harness;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(HERE, "test-fixtures", "fake-impl.mjs");
@@ -30,7 +34,7 @@ const BASE = [
 ];
 
 // impl: [name, mode, {declared?, env?}]
-function suite(vectors, impls, { floors, catalog = CATALOG, required, batchGuard } = {}) {
+function suite(vectors, impls, { floors, catalog = CATALOG, required, batchGuard, limitMs } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vitni-harness-"));
   for (const v of vectors) writeFileSync(join(dir, `${v.name}.json`), JSON.stringify(v));
   const list = impls.map(([name, mode = "echo-anchor", cfg = {}]) => ({
@@ -43,7 +47,7 @@ function suite(vectors, impls, { floors, catalog = CATALOG, required, batchGuard
     },
   }));
   const fl = floors ?? Object.fromEntries(impls.map(([n]) => [n, "all"]));
-  return { dir, ...runSuite({ impls: list, vectorsDir: dir, catalog, floors: fl, required, batchGuard }) };
+  return { dir, ...runSuite({ impls: list, vectorsDir: dir, catalog, floors: fl, required, batchGuard, limitMs }) };
 }
 
 function assertFails(res, re, msg) {
@@ -373,4 +377,207 @@ test("the report names every failure line and the matrix", () => {
   const text = formatReport(r);
   assert.match(text, /UNKNOWN-ATOM typo/);
   assert.match(text, /--- coverage ---/);
+});
+
+// The time limit on a verifier call. LIMIT_MS is long enough for an honest fake
+// to answer on a loaded machine. A fake that hangs gives up by itself after 60 s,
+// and MUST_RETURN_MS tells that apart from the harness stopping it.
+const LIMIT_MS = 5000;
+const MUST_RETURN_MS = 30_000;
+
+// Two impls, one of which misbehaves on the call named by `on`. Every fake logs
+// its calls, so a test can see what was spawned after that one.
+function hangSuite(broken, how, on, { batchGuard, env = {} } = {}) {
+  const log = join(mkdtempSync(join(tmpdir(), "vitni-log-")), "calls");
+  const impls = ["a", "b"].map((name) => [name, "echo-anchor", {
+    env: { FAKE_NAME: name, FAKE_LOG: log, ...env, ...(name === broken ? { FAKE_HANG: how, FAKE_HANG_ON: on } : {}) },
+  }]);
+  const started = Date.now();
+  const r = suite(BASE, impls, { batchGuard, limitMs: LIMIT_MS });
+  return { ...r, ms: Date.now() - started, calls: readFileSync(log, "utf8").trim().split("\n") };
+}
+
+function assertStopped(r, impl, command, vector) {
+  assert.equal(r.ok, false);
+  assert.equal(r.failures.length, 1, `one line, nothing judged from a partial run:\n${r.failures.join("\n")}`);
+  assert.match(r.failures[0], new RegExp(`^TIMEOUT ${impl} ${command} ${vector}: no answer within 5s \\(waited [0-9.]+ s\\); run stopped; `));
+  assert.match(r.failures[0], /a process the verifier started may still be running; a uv cache lock is one known cause/);
+  assert.match(r.failures[0], /: fake: hanging$/, "the head of what the verifier wrote to stderr");
+  const waited = Number(r.failures[0].match(/\(waited ([0-9.]+) s\)/)[1]);
+  assert.ok(waited >= LIMIT_MS / 1000 && waited < MUST_RETURN_MS / 1000, `waited ${waited} s`);
+  assert.ok(r.ms < MUST_RETURN_MS, `returned after ${r.ms} ms`);
+}
+
+// d1 is judged, then b hangs on ed1. The two calls before it and `profiles` ran.
+const UP_TO_ED1 = ["a profiles -", "b profiles -", "a digest d1", "b digest d1", "a verify ed1", "b verify ed1"];
+
+function assertStoppedAtEd1(r) {
+  assertStopped(r, "b", "verify", "ed1");
+  assert.deepEqual(r.calls, UP_TO_ED1, "nothing is spawned after the call that hung");
+  assert.equal(r.passed, 1);
+  assert.match(formatReport(r), /^1\/4 passed\.$/m);
+}
+
+test("the limit on one verifier call is 120 s", () => {
+  assert.equal(harness.SPAWN_LIMIT_MS, 120_000);
+});
+
+test("with no limitMs, every verifier call carries the limit and SIGKILL", () => {
+  const calls = [];
+  const restore = recordSpawns((call) => calls.push(call));
+  try {
+    const honest = ["a", "b"].map((n) => [n, "echo-anchor", { env: { FAKE_BATCH: "honest" } }]);
+    assert.deepEqual(suite(BASE, honest, { batchGuard: true }).failures, []);
+  } finally {
+    restore();
+  }
+  assert.ok(calls.length > 0, "the recorder saw the calls");
+  for (const seen of ["profiles", "jcs", "verify-batch"]) {
+    assert.ok(calls.some((c) => c.args.at(-1) === seen), `no ${seen} call was recorded`);
+  }
+  for (const c of calls) {
+    assert.equal(c.timeout, 120_000, c.args.join(" "));
+    assert.equal(c.killSignal, "SIGKILL", c.args.join(" "));
+  }
+});
+
+test("compare.mjs passes no limit of its own", () => {
+  const log = join(mkdtempSync(join(tmpdir(), "vitni-log-")), "spawns");
+  const recorder = pathToFileURL(join(HERE, "test-fixtures", "spawn-recorder.mjs")).href;
+  // GO_VERIFY is split on spaces, so no absolute path: compare.mjs runs its
+  // verifiers from the repository root
+  const fake = "node conformance/test-fixtures/fake-impl.mjs echo-anchor";
+  const fakeCalls = join(dirname(log), "fake-calls");
+  const r = spawnSync(process.execPath, ["--import", recorder, join(HERE, "compare.mjs")], {
+    encoding: "utf8", timeout: MUST_RETURN_MS,
+    // a declaration that is not a list stops the run after one call per impl
+    env: { ...process.env, SPAWN_LOG: log, FAKE_DECLARED: "{}", FAKE_NAME: "fake", FAKE_LOG: fakeCalls, GO_VERIFY: fake, TS_VERIFY: fake, PY_VERIFY: "", REQUIRE_IMPLS: "" },
+  });
+  assert.equal(r.status, 1, r.stderr);
+  assert.ok(existsSync(log), "the recorder saw the calls");
+  const calls = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2);
+  assert.equal(readFileSync(fakeCalls, "utf8"), "fake profiles -\n".repeat(2), "the calls reached the fake");
+  for (const c of calls) assert.deepEqual([c.timeout, c.killSignal], [120_000, "SIGKILL"]);
+});
+
+test("a vector call that never answers is a TIMEOUT and ends the run", () => {
+  assertStoppedAtEd1(hangSuite("b", "sleep", "verify:ed1"));
+});
+
+test("a verifier that ignores SIGTERM is stopped at the limit all the same", () => {
+  assertStoppedAtEd1(hangSuite("b", "trap", "verify:ed1"));
+});
+
+test("an exit 0 whose child still holds stdout is a TIMEOUT, not a pass", () => {
+  assertStoppedAtEd1(hangSuite("b", "grandchild", "verify:ed1"));
+});
+
+test("a profiles call that never answers stops the run before the next impl is spawned", () => {
+  const r = hangSuite("a", "sleep", "profiles");
+  assertStopped(r, "a", "profiles", "-");
+  assert.deepEqual(r.calls, ["a profiles -"]);
+  assert.equal(r.passed, 0);
+  assert.match(formatReport(r), /^0\/4 passed\.$/m);
+});
+
+test("a verify-batch call that never answers names its vector, and that vector is not counted", () => {
+  const r = hangSuite("b", "sleep", "verify-batch:es1", { batchGuard: true, env: { FAKE_BATCH: "honest" } });
+  assertStopped(r, "b", "verify-batch", "es1");
+  assert.equal(r.calls.at(-1), "b verify-batch es1");
+  assert.equal(r.passed, 3);
+  assert.match(formatReport(r), /^3\/4 passed\.$/m);
+});
+
+// The batch phase has calls of its own after the one that hangs here.
+test("a verify-batch timeout ends the run: no later batch call is made", () => {
+  const r = hangSuite("a", "sleep", "verify-batch:ed1", { batchGuard: true, env: { FAKE_BATCH: "honest" } });
+  assertStopped(r, "a", "verify-batch", "ed1");
+  assert.equal(r.calls.at(-1), "a verify-batch ed1", "nothing is spawned after the call that hung");
+});
+
+// Only a timeout is a result of the run. Anything else thrown is a fault in the
+// run itself and must not be turned into a report.
+test("an error that is not a timeout escapes runSuite", () => {
+  assert.throws(() => runSuite({ impls: [{ name: "a", argv: ["a\0b"], env: {} }], catalog: CATALOG, floors: { a: "all" } }), /null bytes/);
+});
+
+test("a limitMs that would not bound a call is refused", () => {
+  for (const limitMs of [0, null, -1, Number.NaN, Number.POSITIVE_INFINITY, "5000"]) {
+    assert.throws(() => suite(BASE, TWO, { limitMs }), /limitMs must be a finite number above 0/, `limitMs ${String(limitMs)}`);
+  }
+});
+
+// A guard, true before there was any limit: it keeps the limit from being applied
+// as something other than a limit.
+test("guard: an answer that is slow but inside the limit passes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vitni-harness-"));
+  writeFileSync(join(dir, "j1.json"), JSON.stringify(BASE[2]));
+  const slow = `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    console.log(process.argv.at(-1) === "profiles" ? '["canon:jcs"]' : '{"canonical_hex":"31"}');`;
+  const r = runSuite({
+    impls: [{ name: "a", argv: [process.execPath, "-e", slow], env: {} }],
+    vectorsDir: dir, catalog: { atoms: [CATALOG.atoms.find((x) => x.id === "canon:jcs")] }, floors: { a: "all" }, limitMs: 10_000,
+  });
+  assert.deepEqual(r.failures, []);
+  assert.equal(r.passed, 1);
+});
+
+test("a verifier killed by a signal is reported with the signal", () => {
+  const r = hangSuite("b", "selfkill", "verify:ed1");
+  assertFails(r, /^RUNERR ed1: a=ok b=killed by SIGKILL/);
+  assert.equal(r.calls.at(-1), "b jcs j1", "an ordinary failure does not end the run");
+});
+
+test("more output than the harness buffers is named by its code, not as a spawn failure", () => {
+  const r = hangSuite("b", "flood", "verify:ed1");
+  assertFails(r, /^RUNERR ed1: a=ok b=ENOBUFS: spawnSync .+ ENOBUFS\b/);
+  assert.ok(!r.failures.some((l) => /spawn:/.test(l)), r.failures.join("\n"));
+});
+
+test("a declaration that fails counts nothing as passed", () => {
+  const r = suite(BASE, [["a"], ["b", "echo-anchor", { env: { FAKE_DECLARED: "{" } }]]);
+  assertFails(r, /^DECL-INVALID b: profiles exit 1/);
+  assert.equal(r.passed, 0);
+  assert.match(formatReport(r), /^0\/4 passed\.$/m);
+});
+
+test("guard: two vectors under one name both count in a clean run", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vitni-harness-"));
+  for (const file of ["j1", "j2"]) writeFileSync(join(dir, `${file}.json`), JSON.stringify(BASE[2]));
+  const r = runSuite({
+    impls: ["a", "b"].map((name) => ({ name, argv: [process.execPath, FAKE, "echo-anchor"], env: { FAKE_VECTORS: dir } })),
+    vectorsDir: dir, catalog: { atoms: [CATALOG.atoms.find((x) => x.id === "canon:jcs")] }, floors: { a: "all", b: "all" },
+  });
+  assert.equal(r.total, 2);
+  assert.equal(r.passed, 2);
+});
+
+// live.test.mjs calls the reference verifiers directly, without runSuite, so it
+// has to carry the limit itself. Its other calls run compare.mjs, whose verifier
+// calls are bounded by the harness: they name "compare.mjs" in the call. The
+// functions to look for are the ones it imports from child_process, so the
+// import has to be a single list of names.
+test("every direct verifier call in live.test.mjs carries the limit and SIGKILL", () => {
+  const source = readFileSync(join(HERE, "live.test.mjs"), "utf8");
+  assert.equal(source.match(/["'](?:node:)?child_process["']/g)?.length, 1, "one way into child_process");
+  const imported = source.match(/^import \{([^}]*)\} from "node:child_process";$/m);
+  assert.ok(imported, "child_process is imported as a list of names");
+  const names = imported[1].split(",").map((n) => n.trim().split(/\s+as\s+/).at(-1)).filter(Boolean);
+  const calls = [...source.matchAll(new RegExp(`(?<![.\\w])(?:${names.join("|")})\\s*\\(`, "g"))].map((m) => {
+    let depth = 0;
+    for (let i = m.index; i < source.length; i++) {
+      if (source[i] === "(") depth++;
+      else if (source[i] === ")" && --depth === 0) return source.slice(m.index, i + 1);
+    }
+    return source.slice(m.index);
+  });
+  const direct = calls.filter((c) => !c.includes('"compare.mjs"'));
+  assert.equal(direct.length, 2, `the two direct verifier calls:\n${direct.join("\n")}`);
+  assert.ok(calls.length > direct.length, "the compare.mjs runs are told apart");
+  assert.match(source, /^import \{[^}]*\bSPAWN_LIMIT_MS\b[^}]*\} from "\.\/harness\.mjs";$/m);
+  for (const call of direct) {
+    assert.match(call, /\btimeout: SPAWN_LIMIT_MS\b/, call);
+    assert.match(call, /\bkillSignal: "SIGKILL"/, call);
+  }
 });

@@ -26,6 +26,10 @@ export const DEFAULT_FLOORS = join(HERE, "floors.json");
 const ATOM_ID = /^[a-z0-9]+:[A-Za-z0-9._-]+$/;
 const INPUT_FORMS = ["input", "input_raw", "input_raw_b64"];
 
+// How long one verifier call may take. The verifier is an external program under
+// test, so a wait on it has to end. Far above the slowest call the suite makes.
+export const SPAWN_LIMIT_MS = 120_000;
+
 // The registry. Order is the report column order. go and ts always run; py runs
 // only when PY_VERIFY is set. Which impls MUST have run is not decided here: it
 // is the one list in REQUIRE_IMPLS (requiredImpls), which CI sets to go,ts,py.
@@ -71,20 +75,42 @@ export function stdinBytes(vec) {
 
 const oneLine = (s) => String(s).replace(/\s+/g, " ").trim();
 
+// A call that reached the limit. It is thrown, not returned, because it ends the
+// run: a hang that repeats would cost the limit once per call.
+class ImplTimeout extends Error {
+  constructor(details) {
+    super("verifier call timed out");
+    Object.assign(this, details);
+  }
+}
+
 // stdout is captured as raw bytes and compared as bytes: decoding as UTF-8
 // first would turn an invalid byte (a raw 0xff echoed back by an impl) into
 // U+FFFD and hide the bug. Output that is not strict UTF-8 fails the vector.
-function spawnImpl(impl, subcommand, stdin, cwd) {
+// `vector` only names the call if it times out ("-" for `profiles`).
+function spawnImpl(impl, subcommand, stdin, cwd, { limitMs, vector }) {
   const [cmd, ...args] = impl.argv;
   // maxBuffer: the default 1 MiB turns a legitimately large answer (a full
   // verify-batch of 65536 results is about 2.4 MB) into a spawn error.
+  // SIGKILL: spawnSync sends one signal and then waits, so a signal the child
+  // can ignore would not end the wait.
+  const started = Date.now();
   const res = spawnSync(cmd, [...args, subcommand], {
     cwd, input: stdin, env: { ...process.env, ...(impl.env ?? {}) }, maxBuffer: 64 * 1024 * 1024,
+    timeout: limitMs, killSignal: "SIGKILL",
   });
-  if (res.error) return { ok: false, spawn: true, err: `spawn: ${res.error.message}` };
-  if (res.status !== 0) {
-    return { ok: false, err: `exit ${res.status}: ${oneLine((res.stderr ?? "").toString("utf8").slice(0, 200))}` };
+  const stderr = () => oneLine((res.stderr ?? "").toString("utf8").slice(0, 200));
+  // Before `status`: a child that exited 0 while something it started still held
+  // its output reports both.
+  if (res.error?.code === "ETIMEDOUT") {
+    throw new ImplTimeout({ impl: impl.name, subcommand, vector, elapsedMs: Date.now() - started, limitMs, stderr: stderr() });
   }
+  if (res.error && !res.pid) return { ok: false, spawn: true, err: `spawn: ${res.error.message}` };
+  if (res.error) {
+    return { ok: false, err: [res.error.code, res.error.message, stderr()].filter(Boolean).join(": ") };
+  }
+  if (res.signal) return { ok: false, err: `killed by ${res.signal}: ${stderr()}` };
+  if (res.status !== 0) return { ok: false, err: `exit ${res.status}: ${stderr()}` };
   let out = res.stdout ?? Buffer.alloc(0);
   if (out.length > 0 && out[out.length - 1] === 0x0a) out = out.subarray(0, out.length - 1);
   try {
@@ -188,8 +214,8 @@ function loadVectors(vectorsDir, catalogIds, failures) {
 }
 
 // Read one impl's declaration. Returns { declared: Set } or { hard: line }.
-function readDeclaration(impl, cwd, catalogById, failures) {
-  const r = spawnImpl(impl, "profiles", Buffer.alloc(0), cwd);
+function readDeclaration(impl, cwd, catalogById, failures, limitMs) {
+  const r = spawnImpl(impl, "profiles", Buffer.alloc(0), cwd, { limitMs, vector: "-" });
   if (!r.ok) {
     return { hard: r.spawn
       ? `IMPL-UNSPAWNABLE ${impl.name}: ${r.err}`
@@ -234,7 +260,7 @@ function sortedJson(v) {
 // Scope follows the real vectors: an impl is not asked a vector whose gating atoms
 // it does not declare, and one that declines the whole command with exactly
 // cmd:verify-batch is skipped (the real vectors enforce that a decline is uniform).
-function checkBatchDrift({ impls, vectors, declared, gatingIds, cwd, failures, failedVectors }) {
+function checkBatchDrift({ impls, vectors, declared, gatingIds, cwd, limitMs, failures, failedVectors }) {
   let wrapped = 0;
   const fail = (name, line) => { failures.push(line); failedVectors.add(name); };
   for (const entry of vectors) {
@@ -247,7 +273,7 @@ function checkBatchDrift({ impls, vectors, declared, gatingIds, cwd, failures, f
     const gating = vec.profiles.filter((a) => gatingIds.has(a));
     for (const impl of impls) {
       if (gating.some((a) => !declared.get(impl.name).has(a))) continue;
-      const r = spawnImpl(impl, "verify-batch", stdin, cwd);
+      const r = spawnImpl(impl, "verify-batch", stdin, cwd, { limitMs, vector: name });
       if (!r.ok) {
         fail(name, `BATCH-RUNERR ${name} ${impl.name}: ${r.nonUtf8 ? "printed non-UTF-8" : r.err}`);
         continue;
@@ -261,7 +287,14 @@ function checkBatchDrift({ impls, vectors, declared, gatingIds, cwd, failures, f
   if (wrapped === 0) failures.push("BATCH-VACUOUS: the batch drift guard found no structured verify vector with an anchor to wrap");
 }
 
-export function runSuite({ impls, vectorsDir = DEFAULT_VECTORS, catalog, floors, required = [], cwd = ROOT, batchGuard = false }) {
+export function runSuite({
+  impls, vectorsDir = DEFAULT_VECTORS, catalog, floors, required = [], cwd = ROOT, batchGuard = false,
+  limitMs = SPAWN_LIMIT_MS,   // for the self-tests; compare.mjs does not pass it
+}) {
+  // spawnSync reads 0 as "no limit"
+  if (!(Number.isFinite(limitMs) && limitMs > 0)) {
+    throw new TypeError(`limitMs must be a finite number above 0, got ${String(limitMs)}`);
+  }
   const failures = [...validateCatalog(catalog)];
   const names = impls.map((i) => i.name);
   for (const name of required) {
@@ -275,16 +308,42 @@ export function runSuite({ impls, vectorsDir = DEFAULT_VECTORS, catalog, floors,
   const vectors = loadVectors(vectorsDir, catalogIds, failures);
   const total = vectors.length;
   const base = { impls: names, total, matrix: [], failures, failedVectors: new Set(vectors.filter((v) => v.bad).map((v) => v.name ?? v.file)) };
-  const finish = () => ({ ...base, passed: total - base.failedVectors.size, ok: failures.length === 0 });
+  // The vectors the main loop judged. Passed means judged and not failed, so a
+  // run that ends early never counts a vector it did not get to. Entries, not
+  // names: two files under one name are two vectors.
+  const judged = [];
+  const finish = () => ({
+    ...base,
+    passed: judged.filter((v) => !base.failedVectors.has(v.name)).length,
+    ok: failures.length === 0,
+  });
+
+  try {
+    judgeSuite({ impls, names, vectors, total, catalogById, gatingIds, floors, cwd, batchGuard, limitMs, base, judged });
+  } catch (e) {
+    if (!(e instanceof ImplTimeout)) throw e;
+    // The one place a timeout is handled: whatever phase it came from, nothing
+    // more is spawned, and nothing is concluded from the part that did not run.
+    if (e.vector !== "-") base.failedVectors.add(e.vector);
+    failures.push(`TIMEOUT ${e.impl} ${e.subcommand} ${e.vector}: no answer within ${e.limitMs / 1000}s `
+      + `(waited ${(e.elapsedMs / 1000).toFixed(1)} s); run stopped; a process the verifier started may still be running; `
+      + `a uv cache lock is one known cause if the command uses uv${e.stderr ? `: ${e.stderr}` : ""}`);
+  }
+  return finish();
+}
+
+// Spawns the verifiers and records what it finds in `base` and `judged`.
+function judgeSuite({ impls, names, vectors, total, catalogById, gatingIds, floors, cwd, batchGuard, limitMs, base, judged }) {
+  const { failures } = base;
 
   // Each impl declares its gating atoms, once, with empty stdin.
   const declared = new Map();
   let hard = false;
   for (const impl of impls) {
-    const d = readDeclaration(impl, cwd, catalogById, failures);
+    const d = readDeclaration(impl, cwd, catalogById, failures, limitMs);
     if (d.hard) { failures.push(d.hard); hard = true; } else declared.set(impl.name, d.declared);
   }
-  if (hard) return finish();   // cannot judge coverage with an impl that does not run
+  if (hard) return;   // cannot judge coverage with an impl that does not run
 
   // Dead gating atom (S1.4): a catalog atom nothing exercises.
   const used = new Set(vectors.filter((v) => !v.bad).flatMap((v) => v.vec.profiles));
@@ -308,7 +367,8 @@ export function runSuite({ impls, vectorsDir = DEFAULT_VECTORS, catalog, floors,
     if (!groups.has(group)) groups.set(group, { total: 0, answered: Object.fromEntries(names.map((n) => [n, 0])) });
     groups.get(group).total++;
 
-    const runs = impls.map((impl) => ({ impl, r: spawnImpl(impl, vec.command, entry.stdin, cwd) }));
+    const runs = impls.map((impl) => ({ impl, r: spawnImpl(impl, vec.command, entry.stdin, cwd, { limitMs, vector: name }) }));
+    judged.push(entry);   // every call returned; the rest of the iteration spawns nothing
     const bad = runs.filter(({ r }) => !r.ok);
     if (bad.length > 0) {
       const nonUtf8 = runs.some(({ r }) => r.nonUtf8);
@@ -415,7 +475,7 @@ export function runSuite({ impls, vectorsDir = DEFAULT_VECTORS, catalog, floors,
     }
   }
 
-  if (batchGuard) checkBatchDrift({ impls, vectors, declared, gatingIds, cwd, failures, failedVectors: base.failedVectors });
+  if (batchGuard) checkBatchDrift({ impls, vectors, declared, gatingIds, cwd, limitMs, failures, failedVectors: base.failedVectors });
 
   // Floors (S1.18, S1.23): a lower bound on answered vectors.
   failures.push(...validateFloors(floors, names));
@@ -434,7 +494,6 @@ export function runSuite({ impls, vectorsDir = DEFAULT_VECTORS, catalog, floors,
   }));
   base.matrix = matrix;
   base.answered = answered;
-  return finish();
 }
 
 export function formatReport(res) {

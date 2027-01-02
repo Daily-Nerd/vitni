@@ -13,6 +13,19 @@
 //   FAKE_DECLINE_VECTOR  one vector name declined with cmd:<its command> only
 //   FAKE_FORCE_DECLINE   an atom: every vector is declined naming it, in scope or not
 //   FAKE_BATCH           how it answers verify-batch (see below); unset: not scripted
+//   FAKE_HANG_ON         the one call that misbehaves: <subcommand>, or
+//                        <subcommand>:<vector name> (`profiles` has no vector)
+//   FAKE_HANG            how that call misbehaves. The modes that hang first
+//                        write "fake: hanging" to stderr, and end by themselves
+//                        (sleep and trap after 60 s, the grandchild's child
+//                        after 15 s), so a harness with no limit still finishes:
+//                          sleep       never answers, then exits 9
+//                          trap        the same, ignoring SIGTERM
+//                          grandchild  answers and exits 0, leaving a child that
+//                                      holds stdout open
+//                          selfkill    kills itself with SIGKILL
+//                          flood       prints more than the harness buffers
+//   FAKE_NAME, FAKE_LOG  append "<name> <subcommand> <vector|->" to FAKE_LOG per call
 //
 // Modes:
 //   echo-anchor        honest: answers in-scope vectors, declines out-of-scope
@@ -31,7 +44,8 @@
 //
 // A vector may carry `fake_output` (any JSON value) which an answering fake
 // prints instead of the anchor; with neither, the fake prints invalid_input.
-import { readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync, writeSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -42,7 +56,33 @@ const declared = process.env.FAKE_DECLARED ? JSON.parse(process.env.FAKE_DECLARE
 
 function out(text) { process.stdout.write(text + "\n"); }
 
+// Called once per run, as soon as the fake knows which call it is serving.
+// Returns when the fake should go on and answer honestly.
+const HANG_MS = 60_000;
+const GRANDCHILD_MS = 15_000;   // only has to outlive the limit the tests set
+async function called(vector) {
+  if (process.env.FAKE_LOG) {
+    appendFileSync(process.env.FAKE_LOG, `${process.env.FAKE_NAME} ${sub} ${vector ?? "-"}\n`);
+  }
+  if (process.env.FAKE_HANG_ON !== (vector === undefined ? sub : `${sub}:${vector}`)) return;
+  const how = process.env.FAKE_HANG;
+  if (how === "selfkill") process.kill(process.pid, "SIGKILL");
+  if (how === "flood") {
+    await new Promise((done) => process.stdout.write(Buffer.alloc(65 * 1024 * 1024, "x"), done));
+    process.exit(0);
+  }
+  writeSync(2, "fake: hanging\n");
+  if (how === "grandchild") {
+    spawn(process.execPath, ["-e", `setTimeout(() => {}, ${GRANDCHILD_MS})`], { stdio: ["ignore", "inherit", "inherit"] }).unref();
+    return;
+  }
+  if (how === "trap") process.on("SIGTERM", () => {});
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HANG_MS);
+  process.exit(9);
+}
+
 if (sub === "profiles") {
+  await called();
   const list = [...declared];
   if (mode === "declare-unknown") list.push("alg:Nope");
   if (mode === "declare-nongating") list.push("binding:mcp");
@@ -79,6 +119,7 @@ if (sub === "verify-batch" && process.env.FAKE_BATCH) {
     if (!f.endsWith(".json") || f.startsWith("_")) continue;
     const v = JSON.parse(readFileSync(join(process.env.FAKE_VECTORS, f), "utf8"));
     if (v.command === "verify" && v.input !== undefined && JSON.stringify(v.input) === question) {
+      await called(v.name);
       out(JSON.stringify({ results: [sorted(batchMode === "drift" ? { ...v.anchor, extra: 1 } : v.anchor)] }));
       process.exit(0);
     }
@@ -94,6 +135,7 @@ for (const f of readdirSync(process.env.FAKE_VECTORS)) {
   if (v.command === sub && stdinBytes(v).equals(stdin)) { vec = v; break; }
 }
 if (vec === null) { out(JSON.stringify({ error: "invalid_input" })); process.exit(0); }
+await called(vec.name);
 
 if (mode === "crash") { process.stderr.write("boom\n"); process.exit(3); }
 if (mode === "bad-utf8") { process.stdout.write(Buffer.from([0x7b, 0xff, 0x7d, 0x0a])); process.exit(0); }

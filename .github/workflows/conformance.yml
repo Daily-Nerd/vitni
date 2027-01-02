@@ -11,6 +11,7 @@ permissions:
 jobs:
   cross-impl:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       # uv must use the interpreters set up below and never fetch its own.
       # A missing version then fails with a clear error instead of a
@@ -205,6 +206,7 @@ jobs:
   # newer toolchain from being fetched to stand in for it.
   go-minimum:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       GOTOOLCHAIN: local
     steps:
